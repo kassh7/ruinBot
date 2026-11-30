@@ -153,10 +153,18 @@ class TimerCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_create_reset_and_show_statistics(self):
         await self.cog.indit.callback(self.cog, self.interaction, "sör")
         await self.cog.nullaz.callback(self.cog, self.interaction, "sör")
+        reset_message = self.interaction.followup.send.call_args
+        reset_fields = {field.name: field.value for field in reset_message.kwargs["embed"].fields}
+        self.assertIn("Az előző széria:", reset_message.args[0])
+        self.assertNotIn("Mostani széria", reset_fields)
+        self.assertEqual(reset_fields["Nullázások"], "1")
+        self.assertIn("Átlagos idő", reset_fields)
+        self.assertNotIn("A mostani széria", reset_message.kwargs["embed"].footer.text)
         await self.cog.allapot.callback(self.cog, self.interaction, "sör")
         self.assertEqual(self.store.get(1, "sör").reset_count, 1)
         message = self.interaction.followup.send.call_args.kwargs
         fields = {field.name: field.value for field in message["embed"].fields}
+        self.assertIn("Mostani széria", fields)
         self.assertEqual(fields["Nullázások"], "1")
         self.assertIn("Átlagos idő", fields)
         self.assertEqual(message["allowed_mentions"].to_dict(), discord.AllowedMentions.none().to_dict())

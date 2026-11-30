@@ -17,3 +17,7 @@
 - Verification: Python 3.12 `.venv/Scripts/python.exe -m unittest discover -s tests` passed all 100 tests (15 new timer tests). `git diff --check` passed. Tests cover interval arithmetic, restart persistence, atomic reset rollback/concurrency, guild isolation, normalization/uniqueness, pagination/autocomplete, deletion permissions/confirmation, mention safety and guild-only slash registration.
 - Windows sandbox blocked asyncio's local socket-pair initialization; the full suite passed outside the sandbox. No live Discord acceptance yet. Restart/slash sync is needed before the commands appear in Discord.
 - Pending tracker sync: none.
+
+## Reset response correction
+- User reported the redundant `Mostani széria: 0 mp` immediately after resetting. Reset responses now show the completed interval and updated statistics, with no current-streak field or snapshot footer. `/timer allapot` retains the current streak.
+- Updated `cogs/timers.py` and the existing command regression test in `tests/test_timers.py`. All 15 timer tests passed, including reset response contents and retained current streak in status. `git diff --check` passed. Local follow-up commit follows the established check-in preference; user handles pushing. Still awaiting user acceptance in task 36, To verify.

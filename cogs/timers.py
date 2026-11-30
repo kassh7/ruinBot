@@ -28,10 +28,11 @@ def duration_text(seconds):
                     ((days, "nap"), (hours, "óra"), (minutes, "perc"), (seconds, "mp")) if value) or "0 mp"
 
 
-def timer_embed(timer: Timer):
+def timer_embed(timer: Timer, *, show_current=True):
     embed = discord.Embed(title="⏱️ Mióta nem történt meg?", description=f"**{safe_name(timer.name)}**",
                           colour=0xD4A23A)
-    embed.add_field(name="Mostani széria", value=duration_text(timer.elapsed()), inline=False)
+    if show_current:
+        embed.add_field(name="Mostani széria", value=duration_text(timer.elapsed()), inline=False)
     embed.add_field(name="Legutóbbi indulás / nullázás",
                     value=f"<t:{int(timer.last_reset_at)}:F> (<t:{int(timer.last_reset_at)}:R>)\n"
                           f"<@{timer.last_reset_by}>", inline=False)
@@ -45,8 +46,10 @@ def timer_embed(timer: Timer):
                         inline=False)
     embed.add_field(name="Óra létrehozva", value=f"<t:{int(timer.created_at)}:F> • <@{timer.creator_id}>",
                     inline=False)
-    embed.set_footer(text="A statisztika csak a lezárt szériákat számolja; az első az indítástól az első nullázásig tart. "
-                          "A mostani széria a lekérés pillanatában érvényes.")
+    footer = "A statisztika csak a lezárt szériákat számolja; az első az indítástól az első nullázásig tart."
+    if show_current:
+        footer += " A mostani széria a lekérés pillanatában érvényes."
+    embed.set_footer(text=footer)
     return embed
 
 
@@ -97,7 +100,8 @@ class Timers(commands.GroupCog, group_name="timer", group_description="Mióta ne
         if result is not None:
             timer, duration = result
             await interaction.followup.send(f"Na, megint. Az előző széria: **{duration_text(duration)}**.",
-                                            embed=timer_embed(timer), allowed_mentions=discord.AllowedMentions.none())
+                                            embed=timer_embed(timer, show_current=False),
+                                            allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="allapot", description="Mostani széria, átlag, legrövidebb és leghosszabb idő.")
     @app_commands.autocomplete(nev=timer_autocomplete)
