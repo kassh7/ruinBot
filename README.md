@@ -1,5 +1,16 @@
 ez csak cirkadián adjusztment nem igazi bruszt tesomsz.
 
+közös órák – mióta nem történt meg?
+- `/timer indit nev:Cserna elkésett` — elindít egy új órát mostantól. Több külön nevű óra futhat egyszerre, szerverenként külön.
+- `/timer nullaz nev:Cserna elkésett` — megint megtörtént: elmenti az előző széria hosszát, és újraindítja az órát. A nullázás nem törli a korábbi statokat.
+- `/timer allapot nev:Cserna elkésett` — mostani széria, legutóbbi nullázás ideje és kezdeményezője, nullázások száma, átlagos, legrövidebb és leghosszabb lezárt széria.
+- `/timer lista` vagy `/timer lista oldal:2` — a szerver órái, tízesével. A névmezőkben automatikus kiegészítés segít.
+- `/timer torles nev:Cserna elkésett megerosites:True` — végleg törli az órát és a statjait; csak az indítója vagy Manage Server joggal használható.
+
+Az órák közösek: a szerver bármelyik tagja indíthat és nullázhat. A nevek 1–80 karakteresek; kis-/nagybetű, fölösleges szóköz és azonos Unicode-alak nem hoz létre külön órát. Az indítás azt jelenti, hogy az esemény most történt meg; az első lezárt széria az indítástól az első nullázásig tart. Az átlag/min/max csak a lezárt szériákat számolja, a most futót nem. A kiírt eltelt idő a lekérés pillanatában érvényes; frissítéshez kérd le újra az állapotot.
+
+Az órák és a nullázási előzmények a `usr/timers.sqlite3` fájlban maradnak meg, újraindítás alatt is telik az idő. Nincs új függőség vagy `.env` beállítás; a cog automatikusan betöltődik, a parancsok a következő induláskori slash sync után jelennek meg.
+
 setup:
 Python 3.12-t használj, a Docker image is ezen fut.\
 Csinalsz magadnak discord botot meg tokent hozza https://discord.com/developers/applications  

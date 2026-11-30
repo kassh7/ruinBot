@@ -30,3 +30,14 @@ Hungarian Discord bot ("cirkadián adjusztment", not a real robot) built on disc
 - No configured type checker or linter; type annotations are used in parts of the code. Follow the surrounding style.
 - `allowed_mentions` is restrictive (roles/users/everyone off) at the bot level — don't re-enable broad mentions.
 - Don't commit `.env`, `ruinbot.log`, or `usr/` state (see `.gitignore`).
+
+## Timers
+- `cogs/timers.py` exposes guild-only `/timer indit`, `nullaz`, `allapot`, `lista`, `torles` commands; `utils/timers.py` owns transactional storage in `usr/timers.sqlite3`.
+- Named timers are shared by all members of a guild. Creation starts the first interval; resets close an interval and start the next. Average/min/max exclude the currently running interval. Names are Unicode-normalized and case-insensitive within a guild.
+- Deletion removes the timer and reset history, requires explicit confirmation, and is restricted to its creator or members with Manage Server. No new configuration/dependencies.
+
+## Vikunja tracking
+- Instance: https://smackdog.kas.sh. Repository: https://github.com/kassh7/ruinBot. Dedicated project **ruinBot**, project ID **3**, manual Kanban view ID **12**. Do not use carpetslop or Inbox.
+- Buckets: Backlog **9** (default), Ready **12**, In progress **10**, To verify **13**, Done **11** (done bucket). Labels: bug **1**, feature **2**, polish **3**, proposal **4**.
+- Deduplicate relevant open tasks before creating work. Start selected implementation in In progress. Behavior changes await explicit user acceptance in To verify (`done=false`); verified documentation/setup can close after checks. Record outcome, files, verification and limitations. No automatic push/deploy authorization.
+- See `PROJECT_STATE.md` for current task status and pending tracker synchronization.
