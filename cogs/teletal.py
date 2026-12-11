@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -8,6 +9,8 @@ import discord
 from discord.ext import commands
 
 from utils.holiday_cache import get_last_workday
+
+log = logging.getLogger(__name__)
 
 try:
     BUDAPEST_TZ = ZoneInfo("Europe/Budapest")
@@ -18,6 +21,10 @@ except ZoneInfoNotFoundError:
 
 CONFIG_FILE = "usr/teletal_config.json"
 ROLE_PING = discord.AllowedMentions(roles=True)
+
+# Mennyi csúszással fogadunk el még utólagos pingelést? Ennél többel már inkább
+# egy kihagyott hét, mintsem két különböző időpontban szóljunk.
+FIRE_GRACE = timedelta(minutes=90)
 
 DAY_NAMES_HU = [
     "hétfő",
@@ -35,6 +42,10 @@ class teletalReminder(commands.Cog):
         self.bot = bot
         self.config = self.load_config()
         self._loop_task = None
+        # Mely (guild, óra) trigger már elment ma, hogy a kicsúszott ébredés
+        # ne egye meg az egész hetet, de ne is duplázzon.
+        self._fired_date = None
+        self._fired_hours = set()
 
     def cog_unload(self):
         if self._loop_task:
@@ -89,6 +100,11 @@ class teletalReminder(commands.Cog):
             if future_triggers:
                 return min(future_triggers)
 
+        log.error(
+            "🍔 Teletál: 16 héten át nem találtam jövőbe eső triggert "
+            "(hour=%s, amount=%s) — valami nem stimmel az ünnepnap-adatokkal.",
+            cfg.get("hour"), cfg.get("amount", 1),
+        )
         return None
 
     async def _get_next_trigger_across_all_guilds(self):
@@ -96,9 +112,13 @@ class teletalReminder(commands.Cog):
             return None
 
         candidates = []
-        for cfg in self.config.values():
+        for guild_id, cfg in self.config.items():
             next_trigger = await self._get_next_trigger_for_guild(cfg)
             if next_trigger is not None:
+                log.info(
+                    "🍔 Teletál (guild %s): következő trigger: %s",
+                    guild_id, next_trigger.strftime('%Y-%m-%d %H:%M %Z'),
+                )
                 candidates.append(next_trigger)
 
         return min(candidates) if candidates else None
@@ -282,61 +302,111 @@ class teletalReminder(commands.Cog):
     async def _run_loop(self):
         await self.bot.wait_until_ready()
 
+        # Előfordulhat, hogy a loop újraindulása (restart) közben kihagytuk a
+        # már kiszámolt trigger időpontját; a következő ekkor már a jövő heti.
+        # Megpróbálunk utólag szólni, mielőtt bealszunk.
+        try:
+            await self._fire_reminders()
+        except Exception:
+            log.exception("baj van a teletál pótló ellenőrzésben")
+
         while True:
             try:
                 next_trigger = await self._get_next_trigger_across_all_guilds()
 
                 if next_trigger is None:
-                    print("🍔 Teletál: nincs konfiguráció, holnap újrapróbálom...")
+                    if not self.config:
+                        log.info("🍔 Teletál: nincs konfiguráció, holnap újrapróbálom...")
+                    else:
+                        log.error(
+                            "🍔 Teletál: van konfiguráció de nem találtam trigert, "
+                            "holnap újrapróbálom..."
+                        )
                     await asyncio.sleep(86400)
                     continue
 
                 now = datetime.now(BUDAPEST_TZ)
                 sleep_seconds = max(0, (next_trigger - now).total_seconds())
 
-                print(
-                    f"🍔 Teletál loop alszik {sleep_seconds:.0f} másodpercet, "
-                    f"ébredés: {next_trigger.strftime('%Y-%m-%d %H:%M %Z')}"
+                log.info(
+                    "🍔 Teletál loop alszik %d másodpercet, ébredés: %s",
+                    sleep_seconds,
+                    next_trigger.strftime('%Y-%m-%d %H:%M %Z'),
                 )
 
                 await asyncio.sleep(sleep_seconds)
                 await self._fire_reminders()
 
             except asyncio.CancelledError:
-                print("🍔 Teletál loop leállítva (reschedule vagy shutdown).")
+                log.info("🍔 Teletál loop leállítva (reschedule vagy shutdown).")
                 return
-            except Exception as e:
-                print(f"baj van a teletál loopban: {e}")
+            except Exception:
+                log.exception("baj van a teletál loopban")
                 await asyncio.sleep(60)
 
     async def _fire_reminders(self):
         """
         Fires based on the actual current Budapest date/hour.
-        This avoids edge cases from recalculating the next trigger at wake time.
+        A trigger bevezető órája elcsúszik (blokkoló event loop, restart)? Utólag
+        is elmegy — a korábbi pingek helyett csak a legkésőbbi esedéket küldjük el.
         """
         now = datetime.now(BUDAPEST_TZ)
         today = now.date()
 
-        if now.minute != 0:
-            return
+        if self._fired_date != today:
+            self._fired_date = today
+            self._fired_hours.clear()
 
         for guild_id, cfg in self.config.items():
             last_workday = await get_last_workday(today)
 
             if today != last_workday:
+                log.info(
+                    "🍔 Teletál skip (guild %s): a hét utolsó munkanapja %s, "
+                    "nem ma (%s) — nincs pingeles.", guild_id, last_workday, today,
+                )
                 continue
 
-            trigger_hours = [
-                (cfg["hour"] + i) % 24
-                for i in range(cfg.get("amount", 1))
-            ]
+            due = []
+            for i in range(cfg.get("amount", 1)):
+                trigger_hour = (cfg["hour"] + i) % 24
+                key = (guild_id, trigger_hour)
+                if key in self._fired_hours:
+                    continue
+                trigger_dt = datetime.combine(
+                    today,
+                    time(hour=trigger_hour, minute=0, second=0),
+                    tzinfo=BUDAPEST_TZ,
+                )
+                if now < trigger_dt:
+                    continue
+                if now - trigger_dt > FIRE_GRACE:
+                    log.warning(
+                        "🍔 Teletál skip (guild %s): a(z) %02d:00-os trigger %d perce "
+                        "kimaradt, már nem küldöm utólag.",
+                        guild_id, trigger_hour,
+                        (now - trigger_dt).total_seconds() // 60,
+                    )
+                    continue
+                due.append((key, trigger_hour, trigger_dt))
 
-            if now.hour not in trigger_hours:
+            if not due:
+                log.info("🍔 Teletál (guild %s): most nincs esedékes trigger.", guild_id)
                 continue
 
+            # Késői ébredésben több trigger is esedékes lehet; az előzőeket
+            # leadottnak jelöljük, hogy ne menjen el egymás után két azonos ping.
+            for key, trigger_hour, trigger_dt in due[:-1]:
+                self._fired_hours.add(key)
+                log.warning(
+                    "🍔 Teletál (guild %s): a(z) %02d:00-os pingelés kimaradt, a közvetlen "
+                    "következő pótolja.", guild_id, trigger_hour,
+                )
+
+            key, trigger_hour, trigger_dt = due[-1]
             channel = self.bot.get_channel(cfg["channel_id"])
             if not channel:
-                print(f"baj van: nem találom a csatornát a guild {guild_id}-ban")
+                log.error("baj van: nem találom a csatornát a guild %s-ban", guild_id)
                 continue
 
             role_mention = f"<@&{cfg['role_id']}>"
@@ -347,9 +417,14 @@ class teletalReminder(commands.Cog):
 
             try:
                 await channel.send(message, allowed_mentions=ROLE_PING)
-                print(f"🍔 Üzenet elküldve: {channel.name} ({now.strftime('%H:%M %Z')})")
-            except Exception as e:
-                print(f"baj van: {e}")
+                self._fired_hours.add(key)
+                log.info(
+                    "🍔 Üzenet elküldve: %s (%s, trigger: %02d:00, csúszás: %d perc)",
+                    channel.name, now.strftime('%Y-%m-%d %H:%M %Z'), trigger_hour,
+                    (now - trigger_dt).total_seconds() // 60,
+                )
+            except Exception:
+                log.exception("baj van: a teletál üzenet nem ment ki (guild %s)", guild_id)
 
 
 async def setup(bot):

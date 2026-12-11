@@ -1,5 +1,8 @@
 FROM python:3.12
 
+# A printek és a logging azonnal kijön a container logba, ne 8KB bufferben várjon.
+ENV PYTHONUNBUFFERED=1
+
 RUN apt -y update && apt -y upgrade
 ADD ./requirements.txt /app/requirements.txt
 WORKDIR /app
