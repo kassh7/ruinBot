@@ -1,8 +1,11 @@
 import aiohttp
 import json
+import logging
 import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
 
 HOLIDAY_CACHE_FILE = "usr/holidays.json"
 
@@ -42,17 +45,24 @@ async def get_holidays(year=None):
     if year_str in cache_data:
         return cache_data[year_str]
 
-    print(f"🌸 Ünnepnapok lekérése {year}-re az API-ból...")
+    log.info("🌸 Ünnepnapok lekérése %s-re az API-ból...", year)
 
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(f"https://date.nager.at/api/v3/PublicHolidays/{year}/HU") as resp:
                 if resp.status != 200:
-                    print(f"baj van: API returned status {resp.status}")
+                    log.error("baj van: API returned status %s", resp.status)
                     return []
                 holidays = await resp.json()
-    except Exception as e:
-        print(f"baj van: {e}")
+    except Exception:
+        log.exception("baj van: nem sikerült lekérni az ünnepnapokat %s-re", year)
+        return []
+
+    if not isinstance(holidays, list):
+        log.error(
+            "baj van: az ünnep-API lista helyett %s-t adott %s-re; nem cachelem.",
+            type(holidays).__name__, year,
+        )
         return []
 
     cache_data[year_str] = holidays
@@ -61,7 +71,7 @@ async def get_holidays(year=None):
         with open(HOLIDAY_CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(cache_data, f, indent=4, ensure_ascii=False)
     except OSError as e:
-        print(f"baj van cache mentés közben: {e}")
+        log.warning("baj van cache mentés közben: %s", e)
 
     return holidays
 
