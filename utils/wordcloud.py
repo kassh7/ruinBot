@@ -22,8 +22,8 @@ MAX_USERS = 10
 MIN_YEAR = 2025
 MIN_WORD_LEN = 2
 MAX_WORD_LEN = 32
-IMAGE_WIDTH = 1200
-IMAGE_HEIGHT = 900
+IMAGE_WIDTH = 1024
+IMAGE_HEIGHT = 768
 FONT_PATH = Path(__file__).resolve().parents[1] / "res" / "DejaVuSans-Bold.ttf"
 
 MENTION = re.compile(r"<@!?([0-9]{1,19})>")
@@ -190,11 +190,72 @@ def _word_sprite(text, font, color, vertical):
     draw = ImageDraw.Draw(dummy)
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     width, height = max(1, right - left), max(1, bottom - top)
-    sprite = Image.new("RGBA", (width + 2, height + 2), (0, 0, 0, 0))
-    ImageDraw.Draw(sprite).text((1 - left, 1 - top), text, font=font, fill=color + (255,))
+    sprite = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(sprite).text((-left, -top), text, font=font, fill=color + (255,))
     if vertical:
         sprite = sprite.rotate(90, expand=True)
     return sprite
+
+
+class _Occupancy:
+    def __init__(self, width, height, cell=2):
+        self.width = width
+        self.height = height
+        self.cell = cell
+        self.cols = (width + cell - 1) // cell
+        self.rows = (height + cell - 1) // cell
+        self.grid = bytearray(self.cols * self.rows)
+
+    def _range(self, x, y, w, h):
+        x0 = max(0, x // self.cell)
+        y0 = max(0, y // self.cell)
+        x1 = min(self.cols - 1, (x + w - 1) // self.cell)
+        y1 = min(self.rows - 1, (y + h - 1) // self.cell)
+        return x0, y0, x1, y1
+
+    def free(self, x, y, w, h):
+        if x < 0 or y < 0 or x + w > self.width or y + h > self.height:
+            return False
+        x0, y0, x1, y1 = self._range(x, y, w, h)
+        grid = self.grid
+        cols = self.cols
+        for gy in range(y0, y1 + 1):
+            start = gy * cols + x0
+            if any(grid[start:gy * cols + x1 + 1]):
+                return False
+        return True
+
+    def mark(self, x, y, w, h):
+        x0, y0, x1, y1 = self._range(x, y, w, h)
+        cols = self.cols
+        for gy in range(y0, y1 + 1):
+            start = gy * cols + x0
+            self.grid[start:gy * cols + x1 + 1] = b"\x01" * (x1 - x0 + 1)
+
+
+def _font_size_for(index, total, count, max_count, min_count):
+    if max_count == min_count:
+        freq = 0.55
+    else:
+        freq = (count - min_count) / (max_count - min_count)
+    rank = 1.0 - (index / max(1, total - 1))
+    weight = 0.55 * freq + 0.45 * rank
+    # A referencia szerint kevés óriás, sok közepes, a maradék apró hézagkitöltő.
+    if index < 6:
+        return int(108 + weight * 62)
+    if index < 28:
+        return int(46 + weight * 42)
+    if index < 90:
+        return int(24 + weight * 22)
+    return max(12, int(12 + weight * 10))
+
+
+def _try_place(occupancy, sprite, positions):
+    width, height = sprite.size
+    for x, y in positions:
+        if occupancy.free(x, y, width, height):
+            return x, y
+    return None
 
 
 def render_wordcloud(words, *, seed=1):
@@ -205,85 +266,86 @@ def render_wordcloud(words, *, seed=1):
 
     image = Image.new("RGB", (IMAGE_WIDTH, IMAGE_HEIGHT), "black")
     rng = random.Random(seed)
+    occupancy = _Occupancy(IMAGE_WIDTH, IMAGE_HEIGHT, cell=1)
+    drawn = []
+    placed_boxes = []
     max_count = max(count for _, count in chosen)
     min_count = min(count for _, count in chosen)
-    placed_boxes = []
-    drawn = []
-    occupancy = set()
-    cell = 3
+    anchors = (
+        (0.50, 0.48), (0.18, 0.22), (0.82, 0.20), (0.16, 0.78), (0.84, 0.76),
+        (0.50, 0.12), (0.50, 0.88), (0.08, 0.50), (0.92, 0.48), (0.10, 0.10),
+        (0.90, 0.10), (0.10, 0.90), (0.90, 0.90), (0.34, 0.36), (0.66, 0.62),
+    )
 
-    def mark(box):
-        x0, y0, x1, y1 = box
-        for gx in range(x0 // cell, x1 // cell + 1):
-            for gy in range(y0 // cell, y1 // cell + 1):
-                occupancy.add((gx, gy))
-
-    def free(box):
-        x0, y0, x1, y1 = box
-        for gx in range(x0 // cell, x1 // cell + 1):
-            for gy in range(y0 // cell, y1 // cell + 1):
-                if (gx, gy) in occupancy:
-                    return False
-        return True
+    def adjacent_positions(width, height):
+        spots = []
+        for x0, y0, x1, y1 in placed_boxes:
+            spots.extend((
+                (x1, y0), (x0 - width, y0), (x0, y1), (x0, y0 - height),
+                (x1, y1 - height), (x0 - width, y1 - height),
+                (x1 - width, y0 - height), (x1 - width, y1),
+            ))
+        # A vászon széleihez is tapadjanak szavak.
+        spots.extend((
+            (0, 0), (IMAGE_WIDTH - width, 0),
+            (0, IMAGE_HEIGHT - height), (IMAGE_WIDTH - width, IMAGE_HEIGHT - height),
+        ))
+        rng.shuffle(spots)
+        return spots
 
     for index, (text, count) in enumerate(chosen):
-        if max_count == min_count:
-            size = 42
-        else:
-            weight = (count - min_count) / (max_count - min_count)
-            size = int(12 + (weight ** 0.72) * 118)
+        size = _font_size_for(index, len(chosen), count, max_count, min_count)
         color = word_color(index, len(chosen))
-        vertical = rng.random() < 0.34
+        # A nagy szavak között is legyen függőleges, mint a referencián.
+        vertical = (index < 15 and index % 3 == 1) or rng.random() < 0.38
         placed = False
-        for shrink in range(0, 16, 2):
-            font = _font(max(11, size - shrink))
-            sprite = _word_sprite(text, font, color, vertical)
-            width, height = sprite.size
-            if width >= IMAGE_WIDTH - 4 or height >= IMAGE_HEIGHT - 4:
-                vertical = not vertical
-                sprite = _word_sprite(text, font, color, vertical)
+        for shrink in range(0, 28, 3):
+            font = _font(max(9, min(size - shrink, 168)))
+            for orient in (vertical, not vertical):
+                sprite = _word_sprite(text, font, color, orient)
                 width, height = sprite.size
-                if width >= IMAGE_WIDTH - 4 or height >= IMAGE_HEIGHT - 4:
+                if width > IMAGE_WIDTH or height > IMAGE_HEIGHT:
                     continue
-            cx, cy = IMAGE_WIDTH / 2, IMAGE_HEIGHT / 2
-            angle = rng.random() * math.tau
-            radius = 0.0
-            candidates = []
-            for _ in range(1800):
-                candidates.append((
-                    int(cx + math.cos(angle) * radius - width / 2),
-                    int(cy + math.sin(angle) * radius * 0.78 - height / 2),
-                ))
-                angle += 0.33
-                radius += 0.9
-            step = 8 if size < 28 else 14
-            for y in range(1, IMAGE_HEIGHT - height, step):
-                for x in range(1, IMAGE_WIDTH - width, step):
-                    candidates.append((x, y))
-            for x, y in candidates:
-                box = (x, y, x + width, y + height)
-                if (1 <= x and 1 <= y and x + width <= IMAGE_WIDTH - 1
-                        and y + height <= IMAGE_HEIGHT - 1
-                        and free(box) and not _overlaps(box, placed_boxes, pad=1)):
-                    image.paste(sprite, (x, y), sprite)
-                    placed_boxes.append(box)
-                    mark(box)
-                    drawn.append(text)
-                    placed = True
-                    break
+                positions = []
+                if index < len(anchors):
+                    ax, ay = anchors[index]
+                    positions.append((
+                        max(0, min(IMAGE_WIDTH - width, int(ax * IMAGE_WIDTH - width / 2))),
+                        max(0, min(IMAGE_HEIGHT - height, int(ay * IMAGE_HEIGHT - height / 2))),
+                    ))
+                positions.extend(adjacent_positions(width, height))
+                hit = _try_place(occupancy, sprite, positions)
+                if hit is None:
+                    step = 6 if size < 40 else 10
+                    probes = []
+                    for _ in range(280):
+                        probes.append((
+                            rng.randint(0, max(0, IMAGE_WIDTH - width)),
+                            rng.randint(0, max(0, IMAGE_HEIGHT - height)),
+                        ))
+                    hit = _try_place(occupancy, sprite, probes)
+                if hit is None and shrink >= 18:
+                    step = 8
+                    scan = [
+                        (x, y)
+                        for y in range(0, IMAGE_HEIGHT - height + 1, step)
+                        for x in range(0, IMAGE_WIDTH - width + 1, step)
+                    ]
+                    hit = _try_place(occupancy, sprite, scan)
+                if hit is None:
+                    continue
+                x, y = hit
+                image.paste(sprite, (x, y), sprite)
+                occupancy.mark(x, y, width, height)
+                placed_boxes.append((x, y, x + width, y + height))
+                drawn.append(text)
+                placed = True
+                break
             if placed:
                 break
-            vertical = not vertical
-        if not placed:
-            continue
 
     if not drawn:
         raise WordcloudError("A szófelhőt most nem sikerült kirajzolni.")
-
-    bbox = image.getbbox()
-    if bbox:
-        cropped = image.crop(bbox)
-        image = cropped.resize((IMAGE_WIDTH, IMAGE_HEIGHT), Image.Resampling.BICUBIC)
 
     buffer = BytesIO()
     image.save(buffer, format="PNG", optimize=True)

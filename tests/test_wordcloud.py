@@ -163,7 +163,15 @@ class IndexTests(unittest.TestCase):
         from PIL import Image
         from io import BytesIO
         image = Image.open(BytesIO(buffer.getvalue())).convert("RGB")
-        self.assertEqual(image.size, (1200, 900))
+        self.assertEqual(image.size, (1024, 768))
+        # A felhő érje el a téglalap széleit, ne csak középen üljön.
+        width, height = image.size
+        edge_hits = 0
+        for x, y in ((2, 2), (width - 3, 2), (2, height - 3), (width - 3, height - 3),
+                     (width // 2, 2), (width // 2, height - 3), (2, height // 2), (width - 3, height // 2)):
+            if image.getpixel((x, y)) != (0, 0, 0):
+                edge_hits += 1
+        self.assertGreaterEqual(edge_hits, 3)
         pixels = list(image.getdata())
         dark = sum(1 for pixel in pixels if pixel[0] < 20 and pixel[1] < 20 and pixel[2] < 20)
         bright = sum(1 for pixel in pixels if pixel[0] > 40 or pixel[1] > 40 or pixel[2] > 40)
