@@ -1,5 +1,12 @@
 ez csak cirkadián adjusztment nem igazi bruszt tesomsz.
 
+szófelhő:
+- `/wordcloud userek:@példa1 @példa2 @példa3 ev:2025` — a megjelölt userek 2025-ös üzeneteiből csinál szófelhőt. Egy usert is megadhatsz, többet szóközzel egymás után.
+- `/wordcloud userek:@példa1 ev:2026` — ugyanez 2026-ra. Az év 2025-től kérhető.
+- `/wordcloud userek:@példa1 @példa2 ev:all` — az összes eddigi év, nem csak egy.
+
+A Markov-korpusz (`usr/markov`) csak a szöveget őrzi, szerző és dátum nélkül, ezért a szófelhő a Discord csatornaelőzményeiből dolgozik, azokból a csatornákból, threadből és hangcsatornás chatből, amit a bot lát és olvashat. Az üzenetek szerzőjét, évét és szavait a `usr/wordcloud.sqlite3` indexeli: az új üzenetek menet közben bekerülnek, a régi előzményt csatornánként egyszer olvassa végig, utána csak az azóta jött üzeneteket kéri le. Nem tölti be egyszerre a teljes historyt a memóriába, a számlálás és a rajzolás nem a Discord event loopon fut. A felhőn legfeljebb 20 szó van, fehér alapon, vízszintesen. Törölt üzenet, illetve olyan csatorna, amihez nincs Read Message History joga, kimarad. Nincs új függőség vagy `.env` beállítás; a cog automatikusan betöltődik, a parancs a következő induláskori slash sync után jelenik meg.
+
 közös órák – mióta nem történt meg?
 - `/timer indit nev:Cserna elkésett` — elindít egy új órát mostantól. Több külön nevű óra futhat egyszerre, szerverenként külön.
 - `/timer nullaz nev:Cserna elkésett` — megint megtörtént: elmenti az előző széria hosszát, és újraindítja az órát. A nullázás nem törli a korábbi statokat.
