@@ -1,7 +1,8 @@
-"""Szófelhő a megjelölt userek üzeneteiből."""
+"""Szófelhő a megjelölt userek üzeneteiből, egy csatornában."""
 
 import asyncio
 import logging
+import re
 import time
 from datetime import timezone
 
@@ -17,9 +18,12 @@ from utils.wordcloud import (
 
 log = logging.getLogger(__name__)
 HISTORY_BATCH = 400
-SCAN_CONCURRENCY = 6
+SCAN_CONCURRENCY = 4
 SCAN_DEADLINE_SECONDS = 300
 PROGRESS_EDIT_SECONDS = 1.5
+CHANNEL_TYPES = (
+    discord.TextChannel, discord.VoiceChannel, discord.Thread, discord.ForumChannel,
+)
 
 
 def _can_read_history(channel, me):
@@ -27,6 +31,11 @@ def _can_read_history(channel, me):
         return False
     permissions = channel.permissions_for(me)
     return bool(permissions.view_channel and permissions.read_message_history)
+
+
+def _parent_id(channel):
+    parent_id = getattr(channel, "parent_id", None)
+    return parent_id or channel.id
 
 
 def _payload(message):
@@ -72,10 +81,38 @@ class ScanProgress:
         if self.rendering:
             return f"{line}\nRajzolom a felhőt…"
         if self.discovery_done < self.discovery_total:
-            return f"{line}\nCsatornák felderítése: {self.discovery_done}/{self.discovery_total}"
+            return f"{line}\nCsatorna felderítése: {self.discovery_done}/{self.discovery_total}"
         done = sum(1 for value in self.channels.values() if value >= 1)
         total = len(self.channels)
-        return f"{line}\nCsatornák: {done}/{total} • {self.messages} üzenet"
+        return f"{line}\nSzálak: {done}/{total} • {self.messages} üzenet"
+
+
+class ContinueButton(discord.ui.DynamicItem[discord.ui.Button],
+                     template=r"ruinbot:wordcloud:continue:(?P<job_id>[1-9][0-9]{0,18})"):
+    def __init__(self, job_id: int):
+        self.job_id = job_id
+        super().__init__(discord.ui.Button(
+            label="Folytatás",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"ruinbot:wordcloud:continue:{job_id}",
+        ))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match: re.Match[str]):
+        return cls(int(match["job_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Wordcloud")
+        if cog is None:
+            await interaction.response.send_message("A szófelhő most nem elérhető.", ephemeral=True)
+            return
+        await cog.handle_continue(interaction, self.job_id)
+
+
+def continue_view(job_id):
+    view = discord.ui.View(timeout=None)
+    view.add_item(ContinueButton(job_id))
+    return view
 
 
 class Wordcloud(commands.Cog):
@@ -83,15 +120,18 @@ class Wordcloud(commands.Cog):
         self.bot = bot
         self.store = store
         self.guild_locks = {}
+        self.running_jobs = set()
         self.live_queue = asyncio.Queue(maxsize=500)
         self.live_task = None
 
     async def cog_load(self):
         if self.store is None:
             self.store = await asyncio.to_thread(WordIndex)
+        self.bot.add_dynamic_items(ContinueButton)
         self.live_task = asyncio.create_task(self._live_worker())
 
     async def cog_unload(self):
+        self.bot.remove_dynamic_items(ContinueButton)
         if self.live_task is not None:
             self.live_task.cancel()
             try:
@@ -150,7 +190,7 @@ class Wordcloud(commands.Cog):
                 choices.append(app_commands.Choice(name=label, value=value))
         return choices[:25]
 
-    async def _discover_channels(self, guild, progress, on_progress):
+    async def _discover_scope(self, guild, target, progress):
         me = guild.me
         seen = set()
         readable = []
@@ -160,49 +200,42 @@ class Wordcloud(commands.Cog):
             if channel is None or channel.id in seen:
                 return
             seen.add(channel.id)
+            parent_id = target.id if channel.id == target.id else _parent_id(channel)
+            if channel.id != target.id and parent_id != target.id:
+                return
+            self.store.remember_channel(guild.id, channel.id, target.id if channel.id != target.id else channel.id)
             if _can_read_history(channel, me):
                 readable.append(channel)
             else:
                 skipped.append(channel)
 
-        parents = list(getattr(guild, "text_channels", [])) + list(getattr(guild, "forums", []))
-        progress.discovery_total = max(1, 2 + len(parents))
+        progress.discovery_total = 2
         progress.discovery_done = 0
-        await on_progress()
-
-        for channel in list(getattr(guild, "text_channels", [])) + list(getattr(guild, "voice_channels", [])):
-            consider(channel)
+        consider(target)
         progress.discovery_done = 1
-        await on_progress()
 
-        try:
-            active = await guild.active_threads()
-        except (discord.HTTPException, AttributeError):
-            active = list(getattr(guild, "threads", []))
-        for thread in active:
-            consider(thread)
-        progress.discovery_done = 2
-        await on_progress()
-
-        manage_threads = bool(me and me.guild_permissions.manage_threads)
-        for index, parent in enumerate(parents, start=1):
-            if hasattr(parent, "archived_threads") and me is not None and parent.permissions_for(me).view_channel:
+        if not isinstance(target, discord.Thread):
+            try:
+                active = await guild.active_threads()
+            except (discord.HTTPException, AttributeError):
+                active = list(getattr(guild, "threads", []))
+            for thread in active:
+                if getattr(thread, "parent_id", None) == target.id:
+                    consider(thread)
+            manage_threads = bool(me and me.guild_permissions.manage_threads)
+            if hasattr(target, "archived_threads") and me is not None and target.permissions_for(me).view_channel:
                 for private in (False, True):
                     if private and not manage_threads:
                         continue
                     try:
-                        async for thread in parent.archived_threads(limit=None, private=private):
+                        async for thread in target.archived_threads(limit=None, private=private):
                             consider(thread)
                     except (discord.Forbidden, discord.HTTPException, TypeError):
-                        log.info("Archivált threadek nem olvashatók: %s", getattr(parent, "id", "?"))
-            progress.discovery_done = 2 + index
-            await on_progress()
-            await asyncio.sleep(0)
+                        log.info("Archivált threadek nem olvashatók: %s", getattr(target, "id", "?"))
 
         progress.discovery_done = progress.discovery_total
         for channel in readable:
             progress.channels[channel.id] = 0.0
-        await on_progress()
         return readable, skipped
 
     async def _flush(self, batch):
@@ -324,10 +357,10 @@ class Wordcloud(commands.Cog):
         )
         return backfill["ok"]
 
-    async def ensure_guild_index(self, guild, progress, on_progress, deadline):
+    async def ensure_scope_index(self, guild, target, progress, deadline):
         skipped = []
         async with self._lock_for(guild.id):
-            channels, skipped_channels = await self._discover_channels(guild, progress, on_progress)
+            channels, skipped_channels = await self._discover_scope(guild, target, progress)
             skipped.extend(skipped_channels)
             semaphore = asyncio.Semaphore(SCAN_CONCURRENCY)
 
@@ -342,7 +375,6 @@ class Wordcloud(commands.Cog):
                     ok = await self._sync_channel(channel, progress, deadline)
                     if not ok:
                         skipped.append(channel)
-                    await on_progress()
 
             await asyncio.gather(*(worker(channel) for channel in channels))
             if time.monotonic() >= deadline and any(value < 1 for value in progress.channels.values()):
@@ -357,6 +389,8 @@ class Wordcloud(commands.Cog):
                 try:
                     await interaction.edit_original_response(
                         content=text,
+                        attachments=[],
+                        view=None,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     last_text = text
@@ -367,80 +401,150 @@ class Wordcloud(commands.Cog):
             except asyncio.TimeoutError:
                 continue
 
-    @app_commands.command(
-        name="wordcloud",
-        description="Szófelhő a megjelölt userek üzeneteiből, évre vagy mindenre.",
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        userek="Egy vagy több user, pl. @példa1 @példa2 @példa3",
-        ev="Év 2025-től, pl. 2025 vagy 2026, vagy all az összes eddigi évre",
-    )
-    @app_commands.autocomplete(ev=year_autocomplete)
-    async def wordcloud(self, interaction: discord.Interaction, userek: str, ev: str):
-        try:
-            user_ids = parse_users(userek)
-            year = parse_year(ev)
-        except WordcloudError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
-            return
-
-        progress = ScanProgress()
-        await interaction.response.send_message(
-            progress.text(),
-            allowed_mentions=discord.AllowedMentions.none(),
+    def _result_note(self, job, message_count, drawn, skipped, partial):
+        mentions = " ".join(f"<@{user_id}>" for user_id in job["user_ids"])
+        period = "összes eddigi év" if job["year"] is None else str(job["year"])
+        note = (
+            f"<#{job['target_channel_id']}> • {mentions} • {period} • "
+            f"{message_count} üzenet • {len(drawn)} szó"
         )
-        stop_event = asyncio.Event()
-        progress_task = asyncio.create_task(self._progress_loop(interaction, progress, stop_event))
-        deadline = time.monotonic() + SCAN_DEADLINE_SECONDS
+        if skipped:
+            note += f" • {len(skipped)} szálat nem tudtam olvasni"
+        if partial:
+            note += " • 5 perc alatt nem értem a végére, a felhő az eddig beolvasott üzenetekből készült"
+        return note
 
-        async def on_progress():
-            return None
-
+    async def _finish_job(self, interaction, job, progress, skipped):
+        progress.rendering = True
+        channel_ids = await asyncio.to_thread(
+            self.store.scope_channel_ids, job["guild_id"], job["target_channel_id"],
+        )
         try:
-            skipped = await self.ensure_guild_index(interaction.guild, progress, on_progress, deadline)
-            progress.rendering = True
             buffer, drawn, message_count = await asyncio.to_thread(
-                query_and_render, self.store, interaction.guild_id, user_ids, year,
+                query_and_render, self.store, job["guild_id"], job["user_ids"], job["year"], channel_ids,
             )
         except WordcloudError as exc:
-            stop_event.set()
-            await progress_task
             extra = ""
+            view = None
             if progress.partial:
                 extra = " A keresés elérte az 5 perces plafont, ezért ez még nem a teljes előzmény."
+                view = continue_view(job["id"])
+                await asyncio.to_thread(self.store.set_job_partial, job["id"], True)
             await interaction.edit_original_response(
                 content=str(exc) + extra,
+                attachments=[],
+                view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+
+        progress.finished = True
+        partial = progress.partial
+        await asyncio.to_thread(self.store.set_job_partial, job["id"], partial)
+        file = discord.File(buffer, filename="wordcloud.png")
+        await interaction.edit_original_response(
+            content=self._result_note(job, message_count, drawn, skipped, partial),
+            attachments=[file],
+            view=continue_view(job["id"]) if partial else None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _run_job(self, interaction, job, target):
+        progress = ScanProgress()
+        stop_event = asyncio.Event()
+        progress_task = asyncio.create_task(self._progress_loop(interaction, progress, stop_event))
+        deadline = time.monotonic() + SCAN_DEADLINE_SECONDS
+        try:
+            skipped = await self.ensure_scope_index(interaction.guild, target, progress, deadline)
+            stop_event.set()
+            await progress_task
+            await self._finish_job(interaction, job, progress, skipped)
         except Exception:
             log.exception("A szófelhő nem készült el")
             stop_event.set()
             await progress_task
             await interaction.edit_original_response(
                 content="A szófelhő most elakadt. Próbáld újra később.",
+                attachments=[],
+                view=continue_view(job["id"]) if job.get("partial") else None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+        finally:
+            stop_event.set()
+            if not progress_task.done():
+                await progress_task
+            self.running_jobs.discard(job["id"])
+
+    async def handle_continue(self, interaction, job_id):
+        job = await asyncio.to_thread(self.store.get_job, job_id)
+        if job is None:
+            await interaction.response.send_message("Ez a szófelhő-kérés már nincs meg.", ephemeral=True)
+            return
+        if interaction.guild_id != job["guild_id"]:
+            await interaction.response.send_message("Ez a gomb másik szerverhez tartozik.", ephemeral=True)
+            return
+        if job_id in self.running_jobs:
+            await interaction.response.send_message("Már töltöm tovább, várj egy kicsit.", ephemeral=True)
+            return
+        if not job["partial"]:
+            await interaction.response.send_message("Ez a keresés már a végére ért.", ephemeral=True)
             return
 
-        progress.finished = True
-        stop_event.set()
-        await progress_task
+        target = interaction.guild.get_channel_or_thread(job["target_channel_id"])
+        if target is None:
+            try:
+                target = await interaction.guild.fetch_channel(job["target_channel_id"])
+            except (discord.HTTPException, discord.NotFound):
+                await interaction.response.send_message("A csatornát már nem találom.", ephemeral=True)
+                return
 
-        mentions = " ".join(f"<@{user_id}>" for user_id in user_ids)
-        period = "összes eddigi év" if year is None else str(year)
-        note = f"{mentions} • {period} • {message_count} üzenet • {len(drawn)} szó"
-        if skipped:
-            note += f" • {len(skipped)} csatornát nem tudtam olvasni"
-        if progress.partial:
-            note += " • 5 perc alatt nem értem a végére, a felhő az eddig beolvasott üzenetekből készült; a következő kérés folytatja"
-        file = discord.File(buffer, filename="wordcloud.png")
-        await interaction.edit_original_response(
-            content=note,
-            attachments=[file],
+        self.running_jobs.add(job_id)
+        await interaction.response.edit_message(
+            content=ScanProgress().text(),
+            attachments=[],
+            view=None,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        await self._run_job(interaction, job, target)
+
+    @app_commands.command(
+        name="wordcloud",
+        description="Szófelhő egy csatorna megjelölt usereinek üzeneteiből.",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        csatorna="Melyik csatornában keressek? A szálait is nézem.",
+        userek="Egy vagy több user, pl. @példa1 @példa2 @példa3",
+        ev="Év 2025-től, pl. 2025 vagy 2026, vagy all az összes eddigi évre",
+    )
+    @app_commands.autocomplete(ev=year_autocomplete)
+    async def wordcloud(
+        self,
+        interaction: discord.Interaction,
+        csatorna: discord.TextChannel | discord.VoiceChannel | discord.Thread | discord.ForumChannel,
+        userek: str,
+        ev: str,
+    ):
+        try:
+            user_ids = parse_users(userek)
+            year = parse_year(ev)
+        except WordcloudError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        if getattr(csatorna, "id", None) is None:
+            await interaction.response.send_message("Ehhez szöveges csatorna, hangcsatorna, fórum vagy szál kell.", ephemeral=True)
+            return
+
+        job_id = await asyncio.to_thread(
+            self.store.create_job, interaction.guild_id, csatorna.id, user_ids, year, interaction.user.id,
+        )
+        job = await asyncio.to_thread(self.store.get_job, job_id)
+        self.running_jobs.add(job_id)
+        await interaction.response.send_message(
+            ScanProgress().text(),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await self._run_job(interaction, job, csatorna)
 
 
 async def setup(bot: commands.Bot):

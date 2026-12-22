@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 from discord.ext import commands
 
-from cogs.wordcloud import Wordcloud
+from cogs.wordcloud import ContinueButton, Wordcloud
 from utils.wordcloud import (
     MAX_WORDS, WordIndex, WordcloudError, channel_scan_progress, count_words,
     filter_messages, message_year, overall_progress, parse_users, parse_year,
@@ -62,6 +62,15 @@ class FilterAndCountTests(unittest.TestCase):
         all_years = filter_messages(messages, (1,), None)
         self.assertEqual([m["year"] for m in all_years], [2024, 2025, 2026])
 
+    def test_filter_messages_by_channel(self):
+        messages = [
+            {"author_id": 1, "year": 2026, "channel_id": 10, "content": "itt"},
+            {"author_id": 1, "year": 2026, "channel_id": 11, "content": "ott"},
+            {"author_id": 1, "year": 2026, "channel_id": 12, "content": "szál"},
+        ]
+        kept = filter_messages(messages, (1,), 2026, channel_ids=(10, 12))
+        self.assertEqual([m["content"] for m in kept], ["itt", "szál"])
+
     def test_budapest_year_boundary(self):
         # 2025-12-31 23:30 UTC = 2026-01-01 00:30 Budapesten.
         self.assertEqual(message_year(datetime(2025, 12, 31, 23, 30, tzinfo=timezone.utc)), 2026)
@@ -76,19 +85,20 @@ class FilterAndCountTests(unittest.TestCase):
         self.assertEqual(counts["cica"], 3)
         self.assertEqual(counts["kutya"], 2)
         self.assertEqual(counts["kertben"], 1)
+        self.assertEqual(counts["meg"], 1)
         self.assertNotIn("a", counts)
-        self.assertNotIn("meg", counts)
         self.assertNotIn("xd", counts)
         self.assertEqual(displays["cica"], "cica")
 
     def test_word_limit_keeps_at_most_reference_count(self):
-        counts = {f"szo{i:02d}": 100 - i for i in range(35)}
+        counts = {f"szo{chr(97 + i // 26)}{chr(97 + i % 26)}": 400 - i for i in range(240)}
         selected = top_words(counts, limit=MAX_WORDS)
-        self.assertEqual(MAX_WORDS, 20)
-        self.assertEqual(len(selected), 20)
-        self.assertEqual(selected[0][0], "szo00")
-        self.assertEqual(selected[-1][0], "szo19")
-        self.assertEqual(len(top_words(counts, limit=50)), 20)
+        self.assertEqual(MAX_WORDS, 200)
+        self.assertEqual(len(selected), 200)
+        self.assertEqual(selected[0][0], "szoaa")
+        self.assertEqual(selected[-1][0], "szohr")
+        self.assertEqual(len(top_words(counts, limit=500)), 200)
+        self.assertGreater(len(selected), 20)
 
 
 class IndexTests(unittest.TestCase):
@@ -99,6 +109,7 @@ class IndexTests(unittest.TestCase):
 
     def ingest(self, message_id, author_id, created, content, guild_id=1, channel_id=10):
         year = message_year(created)
+        self.store.remember_channel(guild_id, channel_id, channel_id)
         self.store.ingest_batch([(
             message_id, guild_id, channel_id, author_id, int(created.timestamp()),
             year, content, False,
@@ -119,19 +130,53 @@ class IndexTests(unittest.TestCase):
         other, _ = self.store.query_counts(2, (7,), None)
         self.assertEqual(other, {})
 
+    def test_query_filters_by_channel_scope(self):
+        self.ingest(21, 7, ts(2026, 2, 1), "alma korte", channel_id=10)
+        self.ingest(22, 7, ts(2026, 2, 1), "banan banan", channel_id=11)
+        self.ingest(23, 7, ts(2026, 2, 1), "szilva", channel_id=12)
+        self.store.remember_channel(1, 12, 10)
+        scoped = self.store.scope_channel_ids(1, 10)
+        self.assertEqual(scoped, (10, 12))
+        counts, _ = self.store.query_counts(1, (7,), 2026, scoped)
+        self.assertEqual(counts["alma"], 1)
+        self.assertEqual(counts["szilva"], 1)
+        self.assertNotIn("banan", counts)
+        self.assertEqual(self.store.message_count(1, (7,), 2026, scoped), 2)
+
     def test_query_and_render_respects_word_limit(self):
-        words = " ".join(f"szo{i:02d} " * (40 - i) for i in range(30))
+        words = " ".join(
+            f"szo{chr(97 + i // 26)}{chr(97 + i % 26)} " * (40 - (i % 20))
+            for i in range(80)
+        )
         self.ingest(11, 5, ts(2026, 1, 2), words)
-        buffer, drawn, message_count = query_and_render(self.store, 1, (5,), 2026)
+        buffer, drawn, message_count = query_and_render(self.store, 1, (5,), 2026, (10,))
         self.assertEqual(message_count, 1)
-        self.assertLessEqual(len(drawn), 20)
-        self.assertGreater(len(drawn), 0)
+        self.assertLessEqual(len(drawn), MAX_WORDS)
+        self.assertGreater(len(drawn), 20)
         self.assertTrue(buffer.getvalue().startswith(b"\x89PNG"))
 
-    def test_render_caps_input_words(self):
-        words = [(f"szo{i:02d}", 30 - i) for i in range(25)]
-        _, drawn = render_wordcloud(words, seed=3)
-        self.assertLessEqual(len(drawn), 20)
+    def test_render_caps_input_words_and_uses_black_background(self):
+        words = [(f"szo{chr(97 + i // 26)}{chr(97 + i % 26)}", 240 - i) for i in range(230)]
+        buffer, drawn = render_wordcloud(words, seed=3)
+        self.assertLessEqual(len(drawn), MAX_WORDS)
+        self.assertGreater(len(drawn), 20)
+        from PIL import Image
+        from io import BytesIO
+        image = Image.open(BytesIO(buffer.getvalue())).convert("RGB")
+        self.assertEqual(image.size, (1024, 768))
+        # A felhő érje el a téglalap széleit, ne csak középen üljön.
+        width, height = image.size
+        edge_hits = 0
+        for x, y in ((2, 2), (width - 3, 2), (2, height - 3), (width - 3, height - 3),
+                     (width // 2, 2), (width // 2, height - 3), (2, height // 2), (width - 3, height // 2)):
+            if image.getpixel((x, y)) != (0, 0, 0):
+                edge_hits += 1
+        self.assertGreaterEqual(edge_hits, 3)
+        pixels = list(image.getdata())
+        dark = sum(1 for pixel in pixels if pixel[0] < 20 and pixel[1] < 20 and pixel[2] < 20)
+        bright = sum(1 for pixel in pixels if pixel[0] > 40 or pixel[1] > 40 or pixel[2] > 40)
+        self.assertGreater(dark, 1000)
+        self.assertGreater(bright, 1000)
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
@@ -139,15 +184,16 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         command = Wordcloud.wordcloud
         self.assertEqual(command.name, "wordcloud")
         params = list(command._params.keys())
-        self.assertEqual(params, ["userek", "ev"])
+        self.assertEqual(params, ["csatorna", "userek", "ev"])
         self.assertTrue(command.guild_only)
+        self.assertTrue(command._params["csatorna"].required)
 
     async def test_invalid_users_are_rejected_before_scan(self):
         cog = Wordcloud(MagicMock(), store=MagicMock())
         interaction = MagicMock()
         interaction.response.send_message = AsyncMock()
         interaction.response.defer = AsyncMock()
-        await cog.wordcloud.callback(cog, interaction, "nem tag", "2026")
+        await cog.wordcloud.callback(cog, interaction, MagicMock(), "nem tag", "2026")
         interaction.response.send_message.assert_awaited()
         interaction.response.defer.assert_not_awaited()
         self.assertIn("Discord-taggel", interaction.response.send_message.await_args.args[0])
@@ -190,11 +236,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         interaction = MagicMock()
         interaction.guild = guild
         interaction.guild_id = 1
+        interaction.user = MagicMock(id=5)
         interaction.response.send_message = AsyncMock()
         interaction.response.defer = AsyncMock()
         interaction.edit_original_response = AsyncMock()
 
-        await cog.wordcloud.callback(cog, interaction, "<@111>", "2026")
+        await cog.wordcloud.callback(cog, interaction, channel, "<@111>", "2026")
 
         interaction.response.defer.assert_not_awaited()
         first = interaction.response.send_message.await_args.args[0]
@@ -260,3 +307,84 @@ class ProgressTests(unittest.TestCase):
         store.mark_channel(1, 10, newest_id=800, backfill_done=True, oldest_id=50)
         newest, oldest, done = store.channel_state(10)
         self.assertEqual((newest, oldest, done), (800, 50, True))
+
+    def test_continue_job_survives_restart_and_stays_partial_until_done(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "wordcloud.sqlite3"
+        store = WordIndex(path)
+        job_id = store.create_job(1, 10, (111, 222), None, 5)
+        store.set_job_partial(job_id, True)
+        store.mark_channel(1, 10, newest_id=900, backfill_done=False, oldest_id=400)
+        reopened = WordIndex(path)
+        job = reopened.get_job(job_id)
+        self.assertTrue(job["partial"])
+        self.assertEqual(job["user_ids"], (111, 222))
+        self.assertEqual(reopened.channel_state(10), (900, 400, False))
+        reopened.mark_channel(1, 10, newest_id=900, backfill_done=False, oldest_id=120)
+        self.assertEqual(reopened.channel_state(10)[1], 120)
+        reopened.set_job_partial(job_id, True)
+        self.assertTrue(WordIndex(path).get_job(job_id)["partial"])
+        reopened.set_job_partial(job_id, False)
+        self.assertFalse(WordIndex(path).get_job(job_id)["partial"])
+
+
+class ContinueButtonTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_continue_is_rejected_while_running(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = WordIndex(Path(temp.name) / "wordcloud.sqlite3")
+        job_id = store.create_job(1, 10, (111,), 2026, 5)
+        store.set_job_partial(job_id, True)
+        cog = Wordcloud(MagicMock(), store=store)
+        cog.running_jobs.add(job_id)
+        interaction = MagicMock()
+        interaction.guild_id = 1
+        interaction.response.send_message = AsyncMock()
+        interaction.response.edit_message = AsyncMock()
+        await cog.handle_continue(interaction, job_id)
+        interaction.response.send_message.assert_awaited()
+        self.assertIn("Már töltöm", interaction.response.send_message.await_args.args[0])
+        interaction.response.edit_message.assert_not_awaited()
+
+    async def test_sync_continues_from_saved_oldest_id(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = WordIndex(Path(temp.name) / "wordcloud.sqlite3")
+        store.mark_channel(1, 10, newest_id=900, backfill_done=False, oldest_id=400)
+        seen = {}
+
+        class FakeHistory:
+            def __init__(self, kwargs):
+                self.kwargs = kwargs
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        def history(**kwargs):
+            seen.update(kwargs)
+            return FakeHistory(kwargs)
+
+        channel = MagicMock()
+        channel.id = 10
+        channel.last_message_id = 900
+        channel.guild.id = 1
+        channel.history.side_effect = history
+        cog = Wordcloud(MagicMock(), store=store)
+        from cogs.wordcloud import ScanProgress
+        progress = ScanProgress()
+        progress.channels[10] = 0.0
+        await cog._sync_channel(channel, progress, deadline=10**12)
+        self.assertIn("before", seen)
+        self.assertEqual(seen["before"].id, 400)
+        self.assertTrue(store.channel_state(10)[2])
+
+    async def test_continue_button_custom_id_roundtrip(self):
+        button = ContinueButton(42)
+        self.assertEqual(button.item.custom_id, "ruinbot:wordcloud:continue:42")
+        match = ContinueButton.__discord_ui_compiled_template__.fullmatch(button.item.custom_id)
+        restored = await ContinueButton.from_custom_id(None, button.item, match)
+        self.assertEqual(restored.job_id, 42)
