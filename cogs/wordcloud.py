@@ -195,15 +195,20 @@ class Wordcloud(commands.Cog):
         seen = set()
         readable = []
         skipped = []
+        guild_wide = target is None
 
-        def consider(channel):
+        def consider(channel, parent_id=None):
             if channel is None or channel.id in seen:
                 return
             seen.add(channel.id)
-            parent_id = target.id if channel.id == target.id else _parent_id(channel)
-            if channel.id != target.id and parent_id != target.id:
-                return
-            self.store.remember_channel(guild.id, channel.id, target.id if channel.id != target.id else channel.id)
+            if not guild_wide:
+                scope_parent = target.id if channel.id == target.id else _parent_id(channel)
+                if channel.id != target.id and scope_parent != target.id:
+                    return
+                parent_id = target.id if channel.id != target.id else channel.id
+            elif parent_id is None:
+                parent_id = _parent_id(channel)
+            self.store.remember_channel(guild.id, channel.id, parent_id)
             if _can_read_history(channel, me):
                 readable.append(channel)
             else:
@@ -211,27 +216,43 @@ class Wordcloud(commands.Cog):
 
         progress.discovery_total = 2
         progress.discovery_done = 0
-        consider(target)
+        if guild_wide:
+            for channel in list(getattr(guild, "text_channels", [])) + list(getattr(guild, "voice_channels", [])):
+                consider(channel, channel.id)
+            for forum in getattr(guild, "forums", []):
+                consider(forum, forum.id)
+        else:
+            consider(target)
         progress.discovery_done = 1
 
-        if not isinstance(target, discord.Thread):
+        scan_parents = []
+        if guild_wide:
+            scan_parents = list(getattr(guild, "text_channels", [])) + list(getattr(guild, "forums", []))
+        elif target is not None and not isinstance(target, discord.Thread):
+            scan_parents = [target]
+
+        if scan_parents or guild_wide:
             try:
                 active = await guild.active_threads()
             except (discord.HTTPException, AttributeError):
                 active = list(getattr(guild, "threads", []))
+            parent_ids = {parent.id for parent in scan_parents}
             for thread in active:
-                if getattr(thread, "parent_id", None) == target.id:
-                    consider(thread)
+                parent_id = getattr(thread, "parent_id", None)
+                if guild_wide or parent_id in parent_ids:
+                    consider(thread, parent_id or thread.id)
             manage_threads = bool(me and me.guild_permissions.manage_threads)
-            if hasattr(target, "archived_threads") and me is not None and target.permissions_for(me).view_channel:
+            for parent in scan_parents:
+                if not hasattr(parent, "archived_threads") or me is None or not parent.permissions_for(me).view_channel:
+                    continue
                 for private in (False, True):
                     if private and not manage_threads:
                         continue
                     try:
-                        async for thread in target.archived_threads(limit=None, private=private):
-                            consider(thread)
+                        async for thread in parent.archived_threads(limit=None, private=private):
+                            consider(thread, parent.id)
                     except (discord.Forbidden, discord.HTTPException, TypeError):
-                        log.info("Archivált threadek nem olvashatók: %s", getattr(target, "id", "?"))
+                        log.info("Archivált threadek nem olvashatók: %s", getattr(parent, "id", "?"))
 
         progress.discovery_done = progress.discovery_total
         for channel in readable:
@@ -402,10 +423,11 @@ class Wordcloud(commands.Cog):
                 continue
 
     def _result_note(self, job, message_count, drawn, skipped, partial):
-        mentions = " ".join(f"<@{user_id}>" for user_id in job["user_ids"])
+        mentions = " ".join(f"<@{user_id}>" for user_id in job["user_ids"]) or "mindenki"
         period = "összes eddigi év" if job["year"] is None else str(job["year"])
+        where = "minden csatorna" if not job["target_channel_id"] else f"<#{job['target_channel_id']}>"
         note = (
-            f"<#{job['target_channel_id']}> • {mentions} • {period} • "
+            f"{where} • {mentions} • {period} • "
             f"{message_count} üzenet • {len(drawn)} szó"
         )
         if skipped:
@@ -416,9 +438,11 @@ class Wordcloud(commands.Cog):
 
     async def _finish_job(self, interaction, job, progress, skipped):
         progress.rendering = True
-        channel_ids = await asyncio.to_thread(
-            self.store.scope_channel_ids, job["guild_id"], job["target_channel_id"],
-        )
+        channel_ids = None
+        if job["target_channel_id"]:
+            channel_ids = await asyncio.to_thread(
+                self.store.scope_channel_ids, job["guild_id"], job["target_channel_id"],
+            )
         try:
             buffer, drawn, message_count = await asyncio.to_thread(
                 query_and_render, self.store, job["guild_id"], job["user_ids"], job["year"], channel_ids,
@@ -490,13 +514,15 @@ class Wordcloud(commands.Cog):
             await interaction.response.send_message("Ez a keresés már a végére ért.", ephemeral=True)
             return
 
-        target = interaction.guild.get_channel_or_thread(job["target_channel_id"])
-        if target is None:
-            try:
-                target = await interaction.guild.fetch_channel(job["target_channel_id"])
-            except (discord.HTTPException, discord.NotFound):
-                await interaction.response.send_message("A csatornát már nem találom.", ephemeral=True)
-                return
+        target = None
+        if job["target_channel_id"]:
+            target = interaction.guild.get_channel_or_thread(job["target_channel_id"])
+            if target is None:
+                try:
+                    target = await interaction.guild.fetch_channel(job["target_channel_id"])
+                except (discord.HTTPException, discord.NotFound):
+                    await interaction.response.send_message("A csatornát már nem találom.", ephemeral=True)
+                    return
 
         self.running_jobs.add(job_id)
         await interaction.response.edit_message(
@@ -509,21 +535,21 @@ class Wordcloud(commands.Cog):
 
     @app_commands.command(
         name="wordcloud",
-        description="Szófelhő egy csatorna megjelölt usereinek üzeneteiből.",
+        description="Szófelhő. Üresen hagyva mindenki, minden csatorna, összes év.",
     )
     @app_commands.guild_only()
     @app_commands.describe(
-        csatorna="Melyik csatornában keressek? A szálait is nézem.",
-        userek="Egy vagy több user, pl. @példa1 @példa2 @példa3",
-        ev="Év 2025-től, pl. 2025 vagy 2026, vagy all az összes eddigi évre",
+        csatorna="Opcionális. Üresen minden olvasható csatorna; megadva a szálait is nézem.",
+        userek="Opcionális. Egy vagy több user, pl. @példa1 @példa2. Üresen mindenki.",
+        ev="Opcionális. Év 2025-től, vagy all. Üresen összes eddigi év.",
     )
     @app_commands.autocomplete(ev=year_autocomplete)
     async def wordcloud(
         self,
         interaction: discord.Interaction,
-        csatorna: discord.TextChannel | discord.VoiceChannel | discord.Thread | discord.ForumChannel,
-        userek: str,
-        ev: str,
+        csatorna: discord.TextChannel | discord.VoiceChannel | discord.Thread | discord.ForumChannel | None = None,
+        userek: str | None = None,
+        ev: str | None = None,
     ):
         try:
             user_ids = parse_users(userek)
@@ -531,12 +557,17 @@ class Wordcloud(commands.Cog):
         except WordcloudError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
-        if getattr(csatorna, "id", None) is None:
+        if csatorna is not None and getattr(csatorna, "id", None) is None:
             await interaction.response.send_message("Ehhez szöveges csatorna, hangcsatorna, fórum vagy szál kell.", ephemeral=True)
             return
 
         job_id = await asyncio.to_thread(
-            self.store.create_job, interaction.guild_id, csatorna.id, user_ids, year, interaction.user.id,
+            self.store.create_job,
+            interaction.guild_id,
+            None if csatorna is None else csatorna.id,
+            user_ids,
+            year,
+            interaction.user.id,
         )
         job = await asyncio.to_thread(self.store.get_job, job_id)
         self.running_jobs.add(job_id)

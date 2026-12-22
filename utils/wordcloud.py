@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 
 BUDAPEST = ZoneInfo("Europe/Budapest")
@@ -34,24 +34,40 @@ STRIP_RE = re.compile(
 )
 WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
-# A referenciafelhőn a rövid magyar szavak is kellenek a hézagokba.
-# Csak a Discordos zajt dobjuk ki, hogy a felhő sűrű maradjon.
-STOPWORDS = frozenset({
+# Jóváhagyott töltelékszavak. A Discordos zaj külön marad.
+FILLER_WORDS = frozenset({
+    "a", "az",
+    "és", "s", "vagy", "de", "hogy", "ha", "mert", "tehát", "viszont", "illetve",
+    "pedig", "bár", "hanem", "mint",
+    "én", "te", "ő", "mi", "ti", "ők", "ez", "ezt", "azt", "ennek", "annak",
+    "nekem", "neked", "neki", "nekünk", "ami", "aki", "amik", "akik", "ilyen", "olyan",
+    "van", "volt", "lesz", "lehet", "kell", "nincs", "sincs",
+    "itt", "ott", "már", "még", "csak", "is", "sem", "nem", "igen", "hát", "na",
+    "így", "úgy", "akkor", "most", "majd",
+    "the", "an", "and", "or", "is", "are", "to", "of", "it", "this", "that",
+})
+DISCORD_NOISE = frozenset({
     "xd", "xdd", "xddd", "lol", "lmao", "www", "hhh", "hah", "haha", "hahaha",
     "http", "https",
 })
+STOPWORDS = FILLER_WORDS | DISCORD_NOISE
+
+
+def is_excluded_word(word):
+    return bool(word) and word.casefold() in STOPWORDS
 
 PALETTE = (
-    (168, 72, 214),    # lila
-    (92, 126, 255),    # kék
-    (242, 214, 64),    # sárga
-    (86, 214, 92),     # zöld
-    (64, 230, 214),    # cián
-    (242, 92, 176),    # pink
-    (255, 146, 64),    # narancs
-    (186, 96, 255),    # világos lila
-    (120, 210, 255),   # világos kék
-    (255, 214, 96),    # világos sárga
+    (232, 72, 214),    # pink / magenta
+    (168, 232, 64),    # lime
+    (72, 92, 232),     # kék
+    (64, 214, 220),    # cián
+    (236, 214, 64),    # sárga
+    (242, 146, 48),    # narancs
+    (232, 84, 48),     # vöröses narancs
+    (156, 72, 232),    # lila
+    (255, 96, 196),    # világos pink
+    (120, 232, 96),    # világos lime
+    (96, 140, 255),    # világos kék
 )
 
 
@@ -64,7 +80,10 @@ class WordcloudError(Exception):
 
 
 def parse_users(text):
-    if not isinstance(text, str) or not text.strip():
+    # Üres mező: mindenki. A szűrés megmarad, ha adnak meg taget.
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return None
+    if not isinstance(text, str):
         raise WordcloudError("Jelölj meg legalább egy usert, pl. `@példa1 @példa2 @példa3`.")
     if ROLE_OR_EVERYONE.search(text):
         raise WordcloudError("Szerepkört vagy @everyone-t ne jelölj, csak usereket.")
@@ -88,8 +107,9 @@ def parse_users(text):
 
 
 def parse_year(value, *, now=None):
-    if value is None:
-        raise WordcloudError("Add meg az évet: 2025-től, vagy `all` az összes eddigi évre.")
+    # Üres mező: összes eddigi év.
+    if value is None or (isinstance(value, str) and not str(value).strip()):
+        return None
     text = str(value).strip().casefold()
     if text == "all":
         return None
@@ -126,7 +146,7 @@ def tokenize(text):
         if not MIN_WORD_LEN <= len(raw) <= MAX_WORD_LEN:
             continue
         key = raw.casefold()
-        if key in STOPWORDS:
+        if is_excluded_word(key):
             continue
         words.append((key, raw))
     return words
@@ -198,39 +218,35 @@ def _word_sprite(text, font, color, vertical):
 
 
 class _Occupancy:
-    def __init__(self, width, height, cell=2):
+    """Pixelmaszk: a betűk belső lyukai és a ferde hézagok szabadon maradnak."""
+
+    def __init__(self, width, height, cell=1):
         self.width = width
         self.height = height
-        self.cell = cell
-        self.cols = (width + cell - 1) // cell
-        self.rows = (height + cell - 1) // cell
-        self.grid = bytearray(self.cols * self.rows)
+        self.mask = Image.new("L", (width, height), 0)
 
-    def _range(self, x, y, w, h):
-        x0 = max(0, x // self.cell)
-        y0 = max(0, y // self.cell)
-        x1 = min(self.cols - 1, (x + w - 1) // self.cell)
-        y1 = min(self.rows - 1, (y + h - 1) // self.cell)
-        return x0, y0, x1, y1
-
-    def free(self, x, y, w, h):
-        if x < 0 or y < 0 or x + w > self.width or y + h > self.height:
+    def free_sprite(self, sprite, x, y):
+        width, height = sprite.size
+        # A széleken kilóghat és levágódhat, mint a referencián.
+        if x + width <= 0 or y + height <= 0 or x >= self.width or y >= self.height:
             return False
-        x0, y0, x1, y1 = self._range(x, y, w, h)
-        grid = self.grid
-        cols = self.cols
-        for gy in range(y0, y1 + 1):
-            start = gy * cols + x0
-            if any(grid[start:gy * cols + x1 + 1]):
-                return False
-        return True
+        src_x = 0 if x >= 0 else -x
+        src_y = 0 if y >= 0 else -y
+        dst_x = max(0, x)
+        dst_y = max(0, y)
+        vis_w = min(width - src_x, self.width - dst_x)
+        vis_h = min(height - src_y, self.height - dst_y)
+        if vis_w <= 0 or vis_h <= 0:
+            return False
+        alpha = sprite.getchannel("A").crop((src_x, src_y, src_x + vis_w, src_y + vis_h))
+        region = self.mask.crop((dst_x, dst_y, dst_x + vis_w, dst_y + vis_h))
+        overlap = ImageChops.multiply(region, alpha)
+        return overlap.getbbox() is None
 
-    def mark(self, x, y, w, h):
-        x0, y0, x1, y1 = self._range(x, y, w, h)
-        cols = self.cols
-        for gy in range(y0, y1 + 1):
-            start = gy * cols + x0
-            self.grid[start:gy * cols + x1 + 1] = b"\x01" * (x1 - x0 + 1)
+    def mark_sprite(self, sprite, x, y):
+        width, height = sprite.size
+        ink = sprite.getchannel("A").point(lambda value: 255 if value else 0)
+        self.mask.paste(255, (x, y), ink)
 
 
 def _font_size_for(index, total, count, max_count, min_count):
@@ -241,19 +257,20 @@ def _font_size_for(index, total, count, max_count, min_count):
     rank = 1.0 - (index / max(1, total - 1))
     weight = 0.55 * freq + 0.45 * rank
     # A referencia szerint kevés óriás, sok közepes, a maradék apró hézagkitöltő.
-    if index < 6:
-        return int(108 + weight * 62)
-    if index < 28:
-        return int(46 + weight * 42)
-    if index < 90:
-        return int(24 + weight * 22)
-    return max(12, int(12 + weight * 10))
+    if index < 4:
+        return int(152 + weight * 58)
+    if index < 16:
+        return int(68 + weight * 46)
+    if index < 55:
+        return int(36 + weight * 26)
+    if index < 110:
+        return int(20 + weight * 14)
+    return max(10, int(10 + weight * 8))
 
 
 def _try_place(occupancy, sprite, positions):
-    width, height = sprite.size
     for x, y in positions:
-        if occupancy.free(x, y, width, height):
+        if occupancy.free_sprite(sprite, x, y):
             return x, y
     return None
 
@@ -285,64 +302,107 @@ def render_wordcloud(words, *, seed=1):
                 (x1, y1 - height), (x0 - width, y1 - height),
                 (x1 - width, y0 - height), (x1 - width, y1),
             ))
-        # A vászon széleihez is tapadjanak szavak.
+        # A vászon széleihez is tapadjanak szavak, akár levágva.
         spots.extend((
+            (-width // 6, -height // 6),
+            (IMAGE_WIDTH - width + width // 6, -height // 6),
+            (-width // 6, IMAGE_HEIGHT - height + height // 6),
+            (IMAGE_WIDTH - width + width // 6, IMAGE_HEIGHT - height + height // 6),
             (0, 0), (IMAGE_WIDTH - width, 0),
             (0, IMAGE_HEIGHT - height), (IMAGE_WIDTH - width, IMAGE_HEIGHT - height),
         ))
         rng.shuffle(spots)
         return spots
 
+    # A kisebb szavakat a végére hagyjuk, hogy a lyukakat és a betűk belső részét töltsék.
+    fill_from = max(1, int(len(chosen) * 0.72))
     for index, (text, count) in enumerate(chosen):
+        if index >= fill_from:
+            break
         size = _font_size_for(index, len(chosen), count, max_count, min_count)
         color = word_color(index, len(chosen))
         # A nagy szavak között is legyen függőleges, mint a referencián.
-        vertical = (index < 15 and index % 3 == 1) or rng.random() < 0.38
+        vertical = (index < 18 and index % 3 == 1) or rng.random() < 0.40
         placed = False
         for shrink in range(0, 28, 3):
             font = _font(max(9, min(size - shrink, 168)))
             for orient in (vertical, not vertical):
                 sprite = _word_sprite(text, font, color, orient)
                 width, height = sprite.size
-                if width > IMAGE_WIDTH or height > IMAGE_HEIGHT:
+                if width > IMAGE_WIDTH + 40 or height > IMAGE_HEIGHT + 40:
                     continue
                 positions = []
                 if index < len(anchors):
                     ax, ay = anchors[index]
                     positions.append((
-                        max(0, min(IMAGE_WIDTH - width, int(ax * IMAGE_WIDTH - width / 2))),
-                        max(0, min(IMAGE_HEIGHT - height, int(ay * IMAGE_HEIGHT - height / 2))),
+                        int(ax * IMAGE_WIDTH - width / 2),
+                        int(ay * IMAGE_HEIGHT - height / 2),
                     ))
                 positions.extend(adjacent_positions(width, height))
-                hit = _try_place(occupancy, sprite, positions)
-                if hit is None:
-                    step = 6 if size < 40 else 10
-                    probes = []
-                    for _ in range(280):
-                        probes.append((
-                            rng.randint(0, max(0, IMAGE_WIDTH - width)),
-                            rng.randint(0, max(0, IMAGE_HEIGHT - height)),
-                        ))
-                    hit = _try_place(occupancy, sprite, probes)
-                if hit is None and shrink >= 18:
-                    step = 8
+                hit = None
+                # Előbb az üres területeket töltjük, különben a szavak egy kupacba tapadnak.
+                if index >= 6:
+                    step = 3 if size < 48 else 6
                     scan = [
                         (x, y)
-                        for y in range(0, IMAGE_HEIGHT - height + 1, step)
-                        for x in range(0, IMAGE_WIDTH - width + 1, step)
+                        for y in range(-height // 6, IMAGE_HEIGHT - height // 3, step)
+                        for x in range(-width // 6, IMAGE_WIDTH - width // 3, step)
                     ]
+                    rng.shuffle(scan)
                     hit = _try_place(occupancy, sprite, scan)
+                if hit is None:
+                    hit = _try_place(occupancy, sprite, positions)
                 if hit is None:
                     continue
                 x, y = hit
                 image.paste(sprite, (x, y), sprite)
-                occupancy.mark(x, y, width, height)
+                occupancy.mark_sprite(sprite, x, y)
                 placed_boxes.append((x, y, x + width, y + height))
                 drawn.append(text)
                 placed = True
                 break
             if placed:
                 break
+
+    # A kimaradt apró szavak a lyukakba és a nagy betűk belső részeibe kerülnek.
+    pending = [text for text, _ in chosen[fill_from:]] + [text for text, _ in chosen[:fill_from] if text not in drawn]
+    if pending:
+        def collect_holes(step):
+            found = []
+            mask = occupancy.mask
+            for y in range(0, IMAGE_HEIGHT, step):
+                for x in range(0, IMAGE_WIDTH, step):
+                    if mask.getpixel((x, y)) == 0:
+                        found.append((x, y))
+            rng.shuffle(found)
+            return found
+
+        holes = collect_holes(3)
+        for fill_index, text in enumerate(pending):
+            if fill_index and fill_index % 12 == 0:
+                holes = collect_holes(3)
+            color = word_color(len(drawn), len(chosen))
+            placed_fill = False
+            for size in (18, 15, 12, 10, 9):
+                font = _font(size)
+                for vertical in (False, True):
+                    sprite = _word_sprite(text, font, color, vertical)
+                    width, height = sprite.size
+                    positions = [
+                        (x - width // 2, y - height // 2)
+                        for x, y in holes
+                    ]
+                    hit = _try_place(occupancy, sprite, positions)
+                    if hit is None:
+                        continue
+                    x, y = hit
+                    image.paste(sprite, (x, y), sprite)
+                    occupancy.mark_sprite(sprite, x, y)
+                    drawn.append(text)
+                    placed_fill = True
+                    break
+                if placed_fill:
+                    break
 
     if not drawn:
         raise WordcloudError("A szófelhőt most nem sikerült kirajzolni.")
@@ -539,7 +599,7 @@ class WordIndex:
                 (guild_id, target_channel_id, user_ids, year, requester_id, partial)
                 VALUES (?, ?, ?, ?, ?, 0)
                 """,
-                (guild_id, target_channel_id, ",".join(str(user_id) for user_id in user_ids), year, requester_id),
+                (guild_id, target_channel_id or 0, ",".join(str(user_id) for user_id in (user_ids or ())), year, requester_id),
             )
             return cursor.lastrowid
 
@@ -566,10 +626,11 @@ class WordIndex:
             )
 
     def query_counts(self, guild_id, user_ids, year, channel_ids=None):
-        if not user_ids:
-            return Counter(), {}
-        placeholders = ",".join("?" for _ in user_ids)
-        params = [guild_id, *user_ids]
+        params = [guild_id]
+        user_clause = ""
+        if user_ids:
+            user_clause = " AND author_id IN (" + ",".join("?" for _ in user_ids) + ")"
+            params.extend(user_ids)
         year_clause = ""
         if year is not None:
             year_clause = " AND year = ?"
@@ -581,22 +642,26 @@ class WordIndex:
         sql = f"""
             SELECT word, display, SUM(count) AS total
             FROM word_counts
-            WHERE guild_id = ? AND author_id IN ({placeholders}){year_clause}{channel_clause}
+            WHERE guild_id = ?{user_clause}{year_clause}{channel_clause}
             GROUP BY word
         """
         counts = Counter()
         displays = {}
         with closing(self.connect()) as db:
             for row in db.execute(sql, params):
+                # A régi indexben bent maradt töltelékszavakat a felhő építésekor dobjuk ki.
+                if is_excluded_word(row["word"]):
+                    continue
                 counts[row["word"]] = row["total"]
                 displays[row["word"]] = row["display"]
         return counts, displays
 
     def message_count(self, guild_id, user_ids, year, channel_ids=None):
-        if not user_ids:
-            return 0
-        placeholders = ",".join("?" for _ in user_ids)
-        params = [guild_id, *user_ids]
+        params = [guild_id]
+        user_clause = ""
+        if user_ids:
+            user_clause = " AND author_id IN (" + ",".join("?" for _ in user_ids) + ")"
+            params.extend(user_ids)
         year_clause = ""
         if year is not None:
             year_clause = " AND year = ?"
@@ -607,7 +672,7 @@ class WordIndex:
             params.extend(channel_ids)
         sql = f"""
             SELECT COUNT(*) AS n FROM indexed_messages
-            WHERE guild_id = ? AND author_id IN ({placeholders}){year_clause}{channel_clause}
+            WHERE guild_id = ?{user_clause}{year_clause}{channel_clause}
         """
         with closing(self.connect()) as db:
             return db.execute(sql, params).fetchone()["n"]
@@ -686,7 +751,7 @@ def query_and_render(store, guild_id, user_ids, year, channel_ids=None):
     words = top_words(counts, displays, MAX_WORDS)
     message_count = store.message_count(guild_id, user_ids, year, channel_ids)
     if message_count == 0:
-        raise WordcloudError("Nem találtam üzenetet ezektől a userektől ebben az időszakban.")
+        raise WordcloudError("Nem találtam üzenetet ebben a keresésben.")
     if not words:
         raise WordcloudError("Találtam üzeneteket, de értékelhető szó nem maradt belőlük.")
     buffer, drawn = render_wordcloud(words, seed=guild_id or 1)

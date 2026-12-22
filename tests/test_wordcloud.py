@@ -28,8 +28,13 @@ class ParseTests(unittest.TestCase):
         )
         self.assertEqual(parse_users("  <@111>   <@111>  <@222> "), (111, 222))
 
+    def test_parse_users_defaults_to_everyone_when_empty(self):
+        self.assertIsNone(parse_users(None))
+        self.assertIsNone(parse_users(""))
+        self.assertIsNone(parse_users("   "))
+
     def test_parse_users_rejects_plain_names_roles_and_empty(self):
-        for value in ("", "   ", "példa1", "@példa1", "<@&999>", "<@111> extra", "@everyone"):
+        for value in ("példa1", "@példa1", "<@&999>", "<@111> extra", "@everyone"):
             with self.assertRaises(WordcloudError):
                 parse_users(value)
 
@@ -40,10 +45,12 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parse_year("2025", now=now), 2025)
         self.assertEqual(parse_year("2026", now=now), 2026)
         self.assertEqual(year_choices(now), ["all", "2025", "2026"])
+        self.assertIsNone(parse_year(None, now=now))
+        self.assertIsNone(parse_year("", now=now))
 
     def test_parse_year_rejects_before_2025_and_junk(self):
         now = datetime(2026, 12, 22, tzinfo=timezone.utc)
-        for value in ("2024", "2027", "25", "év", "", "alll", "2025-2026"):
+        for value in ("2024", "2027", "25", "év", "alll", "2025-2026"):
             with self.assertRaises(WordcloudError):
                 parse_year(value, now=now)
 
@@ -88,7 +95,26 @@ class FilterAndCountTests(unittest.TestCase):
         self.assertEqual(counts["meg"], 1)
         self.assertNotIn("a", counts)
         self.assertNotIn("xd", counts)
+        self.assertNotIn("és", counts)
+        self.assertNotIn("nem", counts)
         self.assertEqual(displays["cica"], "cica")
+
+    def test_approved_fillers_are_excluded_and_content_words_remain(self):
+        counts, _ = count_words([
+            "Nem MEGYEK a koncertre, mert NINCS jegyem.",
+            "The holnap AND este lesz a meccs, cica marad.",
+            "Ő és te itt vagytok, kutya is jön.",
+        ])
+        for filler in ("nem", "a", "mert", "nincs", "the", "and", "lesz", "ő", "és", "te", "itt", "is"):
+            self.assertNotIn(filler, counts)
+        self.assertGreaterEqual(counts["megyek"], 1)
+        self.assertGreaterEqual(counts["koncertre"], 1)
+        self.assertGreaterEqual(counts["jegyem"], 1)
+        self.assertGreaterEqual(counts["holnap"], 1)
+        self.assertGreaterEqual(counts["meccs"], 1)
+        self.assertGreaterEqual(counts["cica"], 1)
+        self.assertGreaterEqual(counts["kutya"], 1)
+        self.assertIn("meg", count_words(["meg marad"])[0])
 
     def test_word_limit_keeps_at_most_reference_count(self):
         counts = {f"szo{chr(97 + i // 26)}{chr(97 + i % 26)}": 400 - i for i in range(240)}
@@ -129,6 +155,32 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.store.message_count(1, (7, 8), None), 3)
         other, _ = self.store.query_counts(2, (7,), None)
         self.assertEqual(other, {})
+        everyone, _ = self.store.query_counts(1, None, None)
+        self.assertEqual(everyone["szilva"], 1)
+        self.assertEqual(self.store.message_count(1, None, None), 3)
+
+    def test_stored_filler_words_are_filtered_when_building_the_cloud(self):
+        # Közvetlenül az indexbe írunk, mintha a régi számláló még tartalmazná a tölteléket.
+        with self.store.connect() as db:
+            db.execute(
+                """
+                INSERT INTO indexed_messages(id, guild_id, channel_id, author_id, created_at, year)
+                VALUES (90, 1, 10, 7, 1, 2026)
+                """
+            )
+            db.executemany(
+                """
+                INSERT INTO word_counts(guild_id, channel_id, author_id, year, word, display, count)
+                VALUES (1, 10, 7, 2026, ?, ?, ?)
+                """,
+                [("nem", "nem", 9), ("koncert", "koncert", 4), ("xd", "xd", 3)],
+            )
+            db.commit()
+        counts, displays = self.store.query_counts(1, (7,), 2026, (10,))
+        self.assertNotIn("nem", counts)
+        self.assertNotIn("xd", counts)
+        self.assertEqual(counts["koncert"], 4)
+        self.assertEqual(displays["koncert"], "koncert")
 
     def test_query_filters_by_channel_scope(self):
         self.ingest(21, 7, ts(2026, 2, 1), "alma korte", channel_id=10)
@@ -166,12 +218,14 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(image.size, (1024, 768))
         # A felhő érje el a téglalap széleit, ne csak középen üljön.
         width, height = image.size
-        edge_hits = 0
-        for x, y in ((2, 2), (width - 3, 2), (2, height - 3), (width - 3, height - 3),
-                     (width // 2, 2), (width // 2, height - 3), (2, height // 2), (width - 3, height // 2)):
-            if image.getpixel((x, y)) != (0, 0, 0):
-                edge_hits += 1
-        self.assertGreaterEqual(edge_hits, 3)
+
+        def band_has_ink(points):
+            return any(image.getpixel(point) != (0, 0, 0) for point in points)
+
+        self.assertTrue(band_has_ink((x, y) for x in range(0, width, 4) for y in range(0, 12)))
+        self.assertTrue(band_has_ink((x, y) for x in range(0, width, 4) for y in range(height - 12, height)))
+        self.assertTrue(band_has_ink((x, y) for y in range(0, height, 4) for x in range(0, 12)))
+        self.assertTrue(band_has_ink((x, y) for y in range(0, height, 4) for x in range(width - 12, width)))
         pixels = list(image.getdata())
         dark = sum(1 for pixel in pixels if pixel[0] < 20 and pixel[1] < 20 and pixel[2] < 20)
         bright = sum(1 for pixel in pixels if pixel[0] > 40 or pixel[1] > 40 or pixel[2] > 40)
@@ -186,7 +240,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         params = list(command._params.keys())
         self.assertEqual(params, ["csatorna", "userek", "ev"])
         self.assertTrue(command.guild_only)
-        self.assertTrue(command._params["csatorna"].required)
+        self.assertFalse(command._params["csatorna"].required)
+        self.assertFalse(command._params["userek"].required)
+        self.assertFalse(command._params["ev"].required)
 
     async def test_invalid_users_are_rejected_before_scan(self):
         cog = Wordcloud(MagicMock(), store=MagicMock())
