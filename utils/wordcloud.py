@@ -292,9 +292,13 @@ class WordIndex:
                     channel_id INTEGER PRIMARY KEY,
                     guild_id INTEGER NOT NULL,
                     newest_id INTEGER,
+                    oldest_id INTEGER,
                     backfill_done INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(channel_sync)")}
+            if "oldest_id" not in columns:
+                db.execute("ALTER TABLE channel_sync ADD COLUMN oldest_id INTEGER")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -307,36 +311,44 @@ class WordIndex:
     def channel_state(self, channel_id):
         with closing(self.connect()) as db:
             row = db.execute(
-                "SELECT newest_id, backfill_done FROM channel_sync WHERE channel_id = ?",
+                "SELECT newest_id, oldest_id, backfill_done FROM channel_sync WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
         if row is None:
-            return None, False
-        return row["newest_id"], bool(row["backfill_done"])
+            return None, None, False
+        oldest = row["oldest_id"] if "oldest_id" in row.keys() else None
+        return row["newest_id"], oldest, bool(row["backfill_done"])
 
-    def mark_channel(self, guild_id, channel_id, newest_id, backfill_done):
+    def mark_channel(self, guild_id, channel_id, newest_id, backfill_done, oldest_id=None):
         with self._lock, closing(self.connect()) as db, db:
             current = db.execute(
-                "SELECT newest_id, backfill_done FROM channel_sync WHERE channel_id = ?",
+                "SELECT newest_id, oldest_id, backfill_done FROM channel_sync WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             previous_newest = current["newest_id"] if current else None
+            previous_oldest = current["oldest_id"] if current else None
             previous_done = bool(current["backfill_done"]) if current else False
             merged_newest = newest_id
             if previous_newest and newest_id:
                 merged_newest = max(previous_newest, newest_id)
             elif previous_newest:
                 merged_newest = previous_newest
+            merged_oldest = oldest_id
+            if previous_oldest and oldest_id:
+                merged_oldest = min(previous_oldest, oldest_id)
+            elif previous_oldest:
+                merged_oldest = previous_oldest
             db.execute(
                 """
-                INSERT INTO channel_sync(channel_id, guild_id, newest_id, backfill_done)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO channel_sync(channel_id, guild_id, newest_id, oldest_id, backfill_done)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     guild_id = excluded.guild_id,
                     newest_id = excluded.newest_id,
+                    oldest_id = excluded.oldest_id,
                     backfill_done = excluded.backfill_done
                 """,
-                (channel_id, guild_id, merged_newest, int(backfill_done or previous_done)),
+                (channel_id, guild_id, merged_newest, merged_oldest, int(backfill_done or previous_done)),
             )
 
     def ingest_batch(self, rows):
@@ -410,6 +422,74 @@ class WordIndex:
         """
         with closing(self.connect()) as db:
             return db.execute(sql, params).fetchone()["n"]
+
+
+BAR_WIDTH = 13
+BAR_FULL = "█"
+BAR_PART = "▒"
+BAR_EMPTY = "░"
+
+
+def clamp_percent(value):
+    return max(0, min(100, int(value)))
+
+
+def render_status_bar(percent, width=BAR_WIDTH):
+    """Szöveges sáv: tele █, részleges ▒, üres ░, mellette a százalék."""
+    percent = clamp_percent(percent)
+    if width < 1:
+        raise ValueError("width")
+    if percent >= 100:
+        bar = BAR_FULL * width
+    elif percent <= 0:
+        bar = BAR_EMPTY * width
+    else:
+        filled = percent / 100 * width
+        full = int(filled)
+        frac = filled - full
+        chars = [BAR_FULL] * full
+        if full < width:
+            chars.append(BAR_PART if frac >= 0.2 else BAR_EMPTY)
+            chars.extend([BAR_EMPTY] * (width - len(chars)))
+        bar = "".join(chars[:width])
+    return f"{bar} {percent}%"
+
+
+def channel_scan_progress(fetched, *, done=False, last_page_full=False):
+    if done:
+        return 1.0
+    if fetched <= 0:
+        return 0.0
+    estimate = fetched + (100 if last_page_full else 0)
+    return min(0.99, fetched / estimate)
+
+
+def overall_progress(*, discovery_done, discovery_total, channel_progress, rendering=False, finished=False):
+    """Teljes keresés százaléka.
+
+    0–10%: csatornák és threadek felderítése.
+    10–95%: a beolvasandó csatornák átlagos készültsége. Egy kész csatorna 1,
+    egy folyamatban lévő a lekért üzenetek / becsült üzenetek (ha az utolsó
+    oldal tele volt, +100, mert a Discord max. 100-at ad).
+    95–99%: rajzolás. 100% csak a kész válasznál.
+    """
+    if finished:
+        return 100
+    if discovery_total <= 0:
+        discovery = 1.0
+    else:
+        discovery = max(0.0, min(1.0, discovery_done / discovery_total))
+    if discovery < 1.0:
+        return clamp_percent(10 * discovery)
+    if channel_progress:
+        scan = sum(channel_progress) / len(channel_progress)
+    else:
+        scan = 1.0
+    scan = max(0.0, min(1.0, scan))
+    percent = 10 + 85 * scan
+    if rendering:
+        percent = max(percent, 95)
+    return clamp_percent(min(99, percent))
 
 
 def query_and_render(store, guild_id, user_ids, year):

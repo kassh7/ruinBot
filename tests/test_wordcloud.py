@@ -9,9 +9,9 @@ from discord.ext import commands
 
 from cogs.wordcloud import Wordcloud
 from utils.wordcloud import (
-    MAX_WORDS, WordIndex, WordcloudError, count_words, filter_messages,
-    message_year, parse_users, parse_year, query_and_render, render_wordcloud,
-    top_words, year_choices,
+    MAX_WORDS, WordIndex, WordcloudError, channel_scan_progress, count_words,
+    filter_messages, message_year, overall_progress, parse_users, parse_year,
+    query_and_render, render_status_bar, render_wordcloud, top_words, year_choices,
 )
 
 
@@ -151,3 +151,112 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_message.assert_awaited()
         interaction.response.defer.assert_not_awaited()
         self.assertIn("Discord-taggel", interaction.response.send_message.await_args.args[0])
+
+    async def test_command_shows_progress_bar_instead_of_thinking(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = WordIndex(Path(temp.name) / "wordcloud.sqlite3")
+        created = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        store.ingest_batch([(
+            1, 1, 10, 111, int(created.timestamp()), 2026, "felho felho adat adat insight", False,
+        )])
+        store.mark_channel(1, 10, newest_id=1, backfill_done=True, oldest_id=1)
+
+        class FakeHistory:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        me = MagicMock()
+        me.guild_permissions.manage_threads = False
+        channel = MagicMock()
+        channel.id = 10
+        channel.last_message_id = 1
+        channel.permissions_for.return_value = MagicMock(view_channel=True, read_message_history=True)
+        channel.history.return_value = FakeHistory()
+        channel.archived_threads.return_value = FakeHistory()
+        guild = MagicMock()
+        guild.id = 1
+        guild.me = me
+        guild.text_channels = [channel]
+        guild.voice_channels = []
+        guild.forums = []
+        guild.threads = []
+        guild.active_threads = AsyncMock(return_value=[])
+
+        cog = Wordcloud(MagicMock(), store=store)
+        interaction = MagicMock()
+        interaction.guild = guild
+        interaction.guild_id = 1
+        interaction.response.send_message = AsyncMock()
+        interaction.response.defer = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+
+        await cog.wordcloud.callback(cog, interaction, "<@111>", "2026")
+
+        interaction.response.defer.assert_not_awaited()
+        first = interaction.response.send_message.await_args.args[0]
+        self.assertIn("%", first)
+        self.assertTrue(any(char in first for char in "█▒░"))
+        interaction.edit_original_response.assert_awaited()
+        final = interaction.edit_original_response.await_args.kwargs
+        self.assertIn("üzenet", final["content"])
+        self.assertEqual(final["attachments"][0].filename, "wordcloud.png")
+
+
+class ProgressTests(unittest.TestCase):
+    def test_status_bar_uses_requested_characters_and_percent(self):
+        empty = render_status_bar(0)
+        self.assertEqual(empty, "░░░░░░░░░░░░░ 0%")
+        full = render_status_bar(100)
+        self.assertEqual(full, "█████████████ 100%")
+        mid = render_status_bar(46)
+        self.assertTrue(mid.endswith(" 46%"))
+        bar = mid.split()[0]
+        self.assertEqual(len(bar), 13)
+        self.assertTrue(set(bar) <= {"█", "▒", "░"})
+        self.assertIn("█", bar)
+        self.assertIn("░", bar)
+        self.assertEqual(render_status_bar(50), "██████▒░░░░░░ 50%")
+
+    def test_overall_progress_weights_discovery_channels_and_render(self):
+        self.assertEqual(overall_progress(
+            discovery_done=0, discovery_total=10, channel_progress=[],
+        ), 0)
+        self.assertEqual(overall_progress(
+            discovery_done=5, discovery_total=10, channel_progress=[],
+        ), 5)
+        self.assertEqual(overall_progress(
+            discovery_done=10, discovery_total=10, channel_progress=[1, 1, 0, 0],
+        ), 52)
+        self.assertEqual(overall_progress(
+            discovery_done=10, discovery_total=10, channel_progress=[1, 1, 1, 1],
+        ), 95)
+        self.assertEqual(overall_progress(
+            discovery_done=10, discovery_total=10, channel_progress=[1, 1], rendering=True,
+        ), 95)
+        self.assertEqual(overall_progress(
+            discovery_done=10, discovery_total=10, channel_progress=[1], finished=True,
+        ), 100)
+
+    def test_channel_progress_grows_until_the_channel_finishes(self):
+        self.assertEqual(channel_scan_progress(0), 0.0)
+        self.assertLess(channel_scan_progress(100, last_page_full=True), 1.0)
+        self.assertGreater(
+            channel_scan_progress(300, last_page_full=True),
+            channel_scan_progress(100, last_page_full=True),
+        )
+        self.assertEqual(channel_scan_progress(250, done=True), 1.0)
+
+    def test_incomplete_channel_resume_keeps_oldest_and_newest(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = WordIndex(Path(temp.name) / "wordcloud.sqlite3")
+        store.mark_channel(1, 10, newest_id=500, backfill_done=False, oldest_id=200)
+        newest, oldest, done = store.channel_state(10)
+        self.assertEqual((newest, oldest, done), (500, 200, False))
+        store.mark_channel(1, 10, newest_id=800, backfill_done=True, oldest_id=50)
+        newest, oldest, done = store.channel_state(10)
+        self.assertEqual((newest, oldest, done), (800, 50, True))
