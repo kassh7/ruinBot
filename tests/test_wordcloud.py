@@ -95,7 +95,26 @@ class FilterAndCountTests(unittest.TestCase):
         self.assertEqual(counts["meg"], 1)
         self.assertNotIn("a", counts)
         self.assertNotIn("xd", counts)
+        self.assertNotIn("és", counts)
+        self.assertNotIn("nem", counts)
         self.assertEqual(displays["cica"], "cica")
+
+    def test_approved_fillers_are_excluded_and_content_words_remain(self):
+        counts, _ = count_words([
+            "Nem MEGYEK a koncertre, mert NINCS jegyem.",
+            "The holnap AND este lesz a meccs, cica marad.",
+            "Ő és te itt vagytok, kutya is jön.",
+        ])
+        for filler in ("nem", "a", "mert", "nincs", "the", "and", "lesz", "ő", "és", "te", "itt", "is"):
+            self.assertNotIn(filler, counts)
+        self.assertGreaterEqual(counts["megyek"], 1)
+        self.assertGreaterEqual(counts["koncertre"], 1)
+        self.assertGreaterEqual(counts["jegyem"], 1)
+        self.assertGreaterEqual(counts["holnap"], 1)
+        self.assertGreaterEqual(counts["meccs"], 1)
+        self.assertGreaterEqual(counts["cica"], 1)
+        self.assertGreaterEqual(counts["kutya"], 1)
+        self.assertIn("meg", count_words(["meg marad"])[0])
 
     def test_word_limit_keeps_at_most_reference_count(self):
         counts = {f"szo{chr(97 + i // 26)}{chr(97 + i % 26)}": 400 - i for i in range(240)}
@@ -139,6 +158,29 @@ class IndexTests(unittest.TestCase):
         everyone, _ = self.store.query_counts(1, None, None)
         self.assertEqual(everyone["szilva"], 1)
         self.assertEqual(self.store.message_count(1, None, None), 3)
+
+    def test_stored_filler_words_are_filtered_when_building_the_cloud(self):
+        # Közvetlenül az indexbe írunk, mintha a régi számláló még tartalmazná a tölteléket.
+        with self.store.connect() as db:
+            db.execute(
+                """
+                INSERT INTO indexed_messages(id, guild_id, channel_id, author_id, created_at, year)
+                VALUES (90, 1, 10, 7, 1, 2026)
+                """
+            )
+            db.executemany(
+                """
+                INSERT INTO word_counts(guild_id, channel_id, author_id, year, word, display, count)
+                VALUES (1, 10, 7, 2026, ?, ?, ?)
+                """,
+                [("nem", "nem", 9), ("koncert", "koncert", 4), ("xd", "xd", 3)],
+            )
+            db.commit()
+        counts, displays = self.store.query_counts(1, (7,), 2026, (10,))
+        self.assertNotIn("nem", counts)
+        self.assertNotIn("xd", counts)
+        self.assertEqual(counts["koncert"], 4)
+        self.assertEqual(displays["koncert"], "koncert")
 
     def test_query_filters_by_channel_scope(self):
         self.ingest(21, 7, ts(2026, 2, 1), "alma korte", channel_id=10)

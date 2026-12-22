@@ -34,12 +34,27 @@ STRIP_RE = re.compile(
 )
 WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
-# A referenciafelhőn a rövid magyar szavak is kellenek a hézagokba.
-# Csak a Discordos zajt dobjuk ki, hogy a felhő sűrű maradjon.
-STOPWORDS = frozenset({
+# Jóváhagyott töltelékszavak. A Discordos zaj külön marad.
+FILLER_WORDS = frozenset({
+    "a", "az",
+    "és", "s", "vagy", "de", "hogy", "ha", "mert", "tehát", "viszont", "illetve",
+    "pedig", "bár", "hanem", "mint",
+    "én", "te", "ő", "mi", "ti", "ők", "ez", "ezt", "azt", "ennek", "annak",
+    "nekem", "neked", "neki", "nekünk", "ami", "aki", "amik", "akik", "ilyen", "olyan",
+    "van", "volt", "lesz", "lehet", "kell", "nincs", "sincs",
+    "itt", "ott", "már", "még", "csak", "is", "sem", "nem", "igen", "hát", "na",
+    "így", "úgy", "akkor", "most", "majd",
+    "the", "an", "and", "or", "is", "are", "to", "of", "it", "this", "that",
+})
+DISCORD_NOISE = frozenset({
     "xd", "xdd", "xddd", "lol", "lmao", "www", "hhh", "hah", "haha", "hahaha",
     "http", "https",
 })
+STOPWORDS = FILLER_WORDS | DISCORD_NOISE
+
+
+def is_excluded_word(word):
+    return bool(word) and word.casefold() in STOPWORDS
 
 PALETTE = (
     (232, 72, 214),    # pink / magenta
@@ -131,7 +146,7 @@ def tokenize(text):
         if not MIN_WORD_LEN <= len(raw) <= MAX_WORD_LEN:
             continue
         key = raw.casefold()
-        if key in STOPWORDS:
+        if is_excluded_word(key):
             continue
         words.append((key, raw))
     return words
@@ -243,14 +258,14 @@ def _font_size_for(index, total, count, max_count, min_count):
     weight = 0.55 * freq + 0.45 * rank
     # A referencia szerint kevés óriás, sok közepes, a maradék apró hézagkitöltő.
     if index < 4:
-        return int(140 + weight * 56)
+        return int(152 + weight * 58)
     if index < 16:
-        return int(64 + weight * 44)
+        return int(68 + weight * 46)
     if index < 55:
-        return int(34 + weight * 26)
+        return int(36 + weight * 26)
     if index < 110:
         return int(20 + weight * 14)
-    return max(11, int(11 + weight * 8))
+    return max(10, int(10 + weight * 8))
 
 
 def _try_place(occupancy, sprite, positions):
@@ -352,17 +367,23 @@ def render_wordcloud(words, *, seed=1):
     # A kimaradt apró szavak a lyukakba és a nagy betűk belső részeibe kerülnek.
     pending = [text for text, _ in chosen[fill_from:]] + [text for text, _ in chosen[:fill_from] if text not in drawn]
     if pending:
-        holes = []
-        mask = occupancy.mask
-        for y in range(0, IMAGE_HEIGHT, 4):
-            for x in range(0, IMAGE_WIDTH, 4):
-                if mask.getpixel((x, y)) == 0:
-                    holes.append((x, y))
-        rng.shuffle(holes)
-        for text in pending:
+        def collect_holes(step):
+            found = []
+            mask = occupancy.mask
+            for y in range(0, IMAGE_HEIGHT, step):
+                for x in range(0, IMAGE_WIDTH, step):
+                    if mask.getpixel((x, y)) == 0:
+                        found.append((x, y))
+            rng.shuffle(found)
+            return found
+
+        holes = collect_holes(3)
+        for fill_index, text in enumerate(pending):
+            if fill_index and fill_index % 12 == 0:
+                holes = collect_holes(3)
             color = word_color(len(drawn), len(chosen))
             placed_fill = False
-            for size in (16, 13, 11, 9):
+            for size in (18, 15, 12, 10, 9):
                 font = _font(size)
                 for vertical in (False, True):
                     sprite = _word_sprite(text, font, color, vertical)
@@ -628,6 +649,9 @@ class WordIndex:
         displays = {}
         with closing(self.connect()) as db:
             for row in db.execute(sql, params):
+                # A régi indexben bent maradt töltelékszavakat a felhő építésekor dobjuk ki.
+                if is_excluded_word(row["word"]):
+                    continue
                 counts[row["word"]] = row["total"]
                 displays[row["word"]] = row["display"]
         return counts, displays
