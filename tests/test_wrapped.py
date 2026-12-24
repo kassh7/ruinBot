@@ -188,7 +188,7 @@ def message(mid, author, text="teszt", date=None):
 
 
 class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
-    async def test_scope_excludes_role_denies_private_threads_and_unreadable_bot(self):
+    async def test_scope_includes_other_role_denies_but_requires_private_thread_access(self):
         guild = mock_guild()
         requester = MagicMock()
         public = mock_channel(10)
@@ -199,17 +199,18 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         bot_denied.permissions_for.side_effect = lambda member: perms(member is not guild.me)
         guild.text_channels = [public, restricted, deny, bot_denied]
         private = mock_thread(50,public,True)
+        private.fetch_member=AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403,reason="Forbidden"),"No access"))
         active = mock_thread(51,public)
         archived = mock_thread(52,public)
         restricted_thread = mock_thread(53,restricted)
         guild.active_threads.return_value = [private,active,restricted_thread]
         public.archived_threads.side_effect = lambda **kwargs: iter_async([archived,active])
         result = await discover_channels(guild,requester)
-        self.assertEqual({c.id for c in result}, {10,51,52})
+        self.assertEqual({c.id for c in result}, {10,30,51,52})
         restricted.archived_threads.assert_not_called()
-        deny.archived_threads.assert_not_called()
+        deny.archived_threads.assert_any_call(limit=None)
         bot_denied.archived_threads.assert_not_called()
-        public.archived_threads.assert_called_once_with(limit=None)
+        public.archived_threads.assert_any_call(limit=None)
 
     async def test_scan_honors_range_and_never_fetches_private_history(self):
         guild = mock_guild()

@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 from datetime import datetime, timedelta
 import heapq
+import inspect
 import random
 
 import discord
@@ -135,8 +136,11 @@ async def scan_extras(guild,requester,config,now,approved,discover_channels,publ
         await resolve_channel(guild,requester,cid)
     for channel in public_channels:
         current=(guild.get_thread(channel.id) or channel) if isinstance(channel,discord.Thread) else guild.get_channel(channel.id)
-        if current is None or not public_channel(current,guild,requester):
-            raise PermissionError("Public permissions changed")
+        allowed=public_channel(current,guild,requester) if current is not None else False
+        if inspect.isawaitable(allowed):
+            allowed=await allowed
+        if not allowed:
+            raise PermissionError("Source permissions changed")
     if prepare:
         await asyncio.to_thread(save_extra_checkpoint,guild.id,config,end,trip_ids,voice,creators,chat_days)
     if voice is not None and not voice.recognized:
