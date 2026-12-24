@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import re
+from io import BytesIO
 
 import discord
 from discord import app_commands
@@ -24,41 +25,168 @@ PROGRESS_INTERVAL = 10
 NO_MENTIONS = discord.AllowedMentions.none()
 
 
-def public_channel(channel, guild, requester):
-    """Only universally readable public channels, no private threads or role/member denies."""
+def readable(channel, member):
+    if channel is None or member is None:
+        return False
+    permissions=channel.permissions_for(member)
+    return permissions.view_channel and permissions.read_message_history
+
+
+def current_member(guild,requester):
+    cached=guild.get_member(requester.id)
+    return cached if isinstance(cached,discord.Member) else requester
+
+
+def eligible_channel(channel, guild, requester):
+    """No private/age-restricted sources; both owner and bot must read history."""
+    if channel is None:
+        return False
     if isinstance(channel, discord.Thread):
         if channel.is_private():
             return False
-        parent = guild.get_channel(channel.parent_id)
-        if parent is None or not public_channel(parent, guild, requester):
+        parent=guild.get_channel(channel.parent_id)
+        if not eligible_channel(parent,guild,requester):
             return False
-    else:
-        if getattr(channel, "is_nsfw", lambda: False)() is True:
+    elif getattr(channel,"is_nsfw",lambda:False)() is True:
+        return False
+    return readable(channel,guild.me) and readable(channel,current_member(guild,requester))
+
+
+def fresh_channel(guild,channel):
+    if channel is None:
+        return None
+    if isinstance(channel,discord.Thread):
+        return guild.get_thread(channel.id) or channel
+    return guild.get_channel(channel.id)
+
+
+def current_audience(guild,requester,target):
+    """Current human viewers of the intended posting channel, not @everyone.
+
+    View Channel is sufficient to see a newly posted message. Each source
+    additionally requires Read Message History for every such viewer.
+    """
+    if target is None:
+        return None  # conservative universal scope for legacy callers
+    target=fresh_channel(guild,target)
+    if isinstance(requester,discord.Member) and guild.chunked and guild.get_member(requester.id) is None:
+        raise PermissionError("Requester is no longer a cached guild member")
+    requester=current_member(guild,requester)
+    if not eligible_channel(target,guild,requester):
+        raise PermissionError("Unreadable target channel")
+    if not guild.chunked:
+        raise PermissionError("Incomplete guild member cache")
+    # Include the requesting member even if their cache entry was transiently
+    # unavailable. Bot accounts are not the audience for the final recap.
+    viewers={m.id:m for m in guild.members if not m.bot and target.permissions_for(m).view_channel}
+    viewers[requester.id]=requester
+    return tuple(viewers.values())
+
+
+async def ensure_audience(guild,requester,target):
+    if target is None:
+        return None
+    if not guild.chunked:
+        # Intents.members is enabled by the bot; do not silently mistake an
+        # incomplete cache for the actual audience.
+        await asyncio.wait_for(guild.chunk(cache=True),timeout=45)
+    return current_audience(guild,requester,target)
+
+
+def public_channel(channel, guild, requester, audience=None):
+    """Shared with all actual destination viewers; universal scope as fallback."""
+    if not eligible_channel(channel,guild,requester):
+        return False
+    if isinstance(channel,discord.Thread):
+        parent=guild.get_channel(channel.parent_id)
+        if not public_channel(parent,guild,requester,audience):
             return False
-        everyone = channel.permissions_for(guild.default_role)
-        if not (everyone.view_channel and everyone.read_message_history):
+    if audience is not None:
+        return all(readable(channel,member) for member in audience)
+    # Backwards-compatible conservative test for callers without a destination.
+    if not isinstance(channel,discord.Thread):
+        everyone=channel.permissions_for(guild.default_role)
+        if not(everyone.view_channel and everyone.read_message_history):
             return False
         if any(o.view_channel is False or o.read_message_history is False
                for o in channel.overwrites.values()):
             return False
-    for member in (guild.me, requester):
-        if member is None:
-            return False
-        permissions = channel.permissions_for(member)
-        if not (permissions.view_channel and permissions.read_message_history):
-            return False
     return True
 
 
-async def discover_channels(guild, requester, excluded=()):
+def scope_excluded(channel,guild,excluded):
+    if channel.id in excluded:
+        return True
+    if isinstance(channel,discord.Thread):
+        if channel.parent_id in excluded:
+            return True
+        parent=guild.get_channel(channel.parent_id)
+        return parent is not None and getattr(parent,"category_id",None) in excluded
+    return getattr(channel,"category_id",None) in excluded
+
+
+def exclusion_reason(channel,guild,requester,excluded,audience):
+    if scope_excluded(channel,guild,excluded):
+        return "Kizárva a konfigurációban"
+    if isinstance(channel,discord.Thread):
+        if channel.is_private():
+            return "Privát szál"
+        parent=guild.get_channel(channel.parent_id)
+        if parent is None:
+            return "Nem elérhető szülőcsatorna"
+        if getattr(parent,"is_nsfw",lambda:False)() is True:
+            return "Korhatáros szülőcsatorna"
+    elif getattr(channel,"is_nsfw",lambda:False)() is True:
+        return "Korhatáros csatorna"
+    if not readable(channel,guild.me):
+        return "A bot nem láthatja vagy nem olvashatja az előzményeket"
+    if not readable(channel,requester):
+        return "A tulajdonos nem láthatja vagy nem olvashatja az előzményeket"
+    blocked=sum(not readable(channel,m) for m in audience)
+    if blocked:
+        return f"{blocked} célcsatornai olvasó nem fér hozzá az előzményekhez"
+    if not public_channel(channel,guild,requester,audience):
+        return "Nem olvasható szülőcsatorna"
+    return "Bevonva" if hasattr(channel,"history") else "Bevonva (a nyilvános fórumszálak)"
+
+
+async def scope_diagnostic(guild,requester,target,excluded):
+    audience=await ensure_audience(guild,requester,target)
+    channels=[*guild.text_channels,*guild.voice_channels,*guild.forums]
+    try:
+        channels+=await asyncio.wait_for(guild.active_threads(),timeout=20)
+        active_note="Az aktív szálak is szerepelnek. Az archív szálak a beolvasáskor derülnek fel."
+    except (discord.HTTPException,asyncio.TimeoutError):
+        active_note="Az aktív szálak listája nem volt elérhető."
+    lines=[f"Wrapped célcsatorna: #{target.name} ({target.id})",
+           f"Jelenlegi emberi olvasók: {len(audience)}",active_note,
+           "@everyone: megtekintés / előzmények olvasása; felülírás = bármely tiltás",
+           "A régi szűrő minden egyes tiltás miatt kizárta a csatornát.", "",]
+    counts={}
+    for channel in channels:
+        reason=exclusion_reason(channel,guild,requester,excluded,audience)
+        counts[reason]=counts.get(reason,0)+1
+        # The owner may not personally be entitled to know a hidden name.
+        can_view=channel.permissions_for(requester).view_channel
+        name=channel.name if can_view else "[nem látható csatorna]"
+        everyone=channel.permissions_for(guild.default_role)
+        source=guild.get_channel(channel.parent_id) if isinstance(channel,discord.Thread) else channel
+        overwrites=getattr(source,"overwrites",{})
+        denies=sum(o.view_channel is False or o.read_message_history is False for o in overwrites.values())
+        lines.append(f"#{name} ({channel.id}) | {reason} | "
+                     f"@everyone: {'igen' if everyone.view_channel else 'nem'} / "
+                     f"{'igen' if everyone.read_message_history else 'nem'} | tiltó felülírások: {denies}")
+    lines[5:5]=[f"{n} × {reason}" for reason,n in sorted(counts.items())]
+    return "\n".join(lines)
+
+
+async def discover_channels(guild, requester, excluded=(), audience=None):
     """Discover only public text/voice chats and public forum/thread posts."""
     seen = {}
     excluded = set(excluded)
 
     def allowed(channel):
-        return (channel.id not in excluded
-                and (not isinstance(channel, discord.Thread) or channel.parent_id not in excluded)
-                and public_channel(channel, guild, requester))
+        return not scope_excluded(channel,guild,excluded) and public_channel(channel,guild,requester,audience)
 
     def add(channel):
         if hasattr(channel, "history") and allowed(channel):
@@ -124,7 +252,7 @@ def build_embed(stats, guild_id, channel_count):
     comparison_end = f" • {stats.end:%m.%d. %H:%M}-ig" if incomplete_year else ""
     embed = discord.Embed(
         title=f"🎉 Szerver Wrapped {year}",
-        description=(f"Nyilvános, mindenki számára olvasható csatornák és szálak • "
+        description=(f"A célcsatorna olvasói számára hozzáférhető közös csatornák és szálak • "
                      f"{channel_count} előzmény • budapesti idő szerint{comparison_end}\n"
                      "A jelenleg elérhető üzenetek alapján, a botok nélkül."),
         colour=0xE848D6,
@@ -254,9 +382,10 @@ class Wrapped(commands.Cog):
                 group.create_task(worker(channel))
         return channels
 
-    async def calculate(self, guild, requester, year, now, progress, use_cache=True):
+    async def calculate(self, guild, requester, year, now, progress, use_cache=True, target=None):
         excluded = excluded_ids(load_config())
-        channels = await discover_channels(guild, requester, excluded)
+        audience = await ensure_audience(guild,requester,target)
+        channels = await discover_channels(guild, requester, excluded, audience)
         ids = {c.id for c in channels}
         cached = await asyncio.to_thread(load_checkpoint, guild.id, year, now, ids, excluded) if use_cache else None
         stats, previous_ids, cutoff = cached if cached else (WrappedStats(year, now), set(), None)
@@ -264,24 +393,41 @@ class Wrapped(commands.Cog):
         return stats, channels, excluded, cutoff
 
     @staticmethod
-    def scope_unchanged(guild, requester, channels, excluded):
+    def scope_unchanged(guild, requester, channels, excluded, target=None):
         if excluded != excluded_ids(load_config()):
             return False
-        for c in channels:
-            fresh = (guild.get_thread(c.id) or c) if isinstance(c, discord.Thread) else guild.get_channel(c.id)
-            if fresh is None or not public_channel(fresh, guild, requester):
-                return False
-        return True
+        try:
+            audience=current_audience(guild,requester,target)
+        except PermissionError:
+            return False
+        return all((fresh:=fresh_channel(guild,c)) is not None and not scope_excluded(fresh,guild,excluded)
+                   and public_channel(fresh,guild,requester,audience) for c in channels)
 
-    async def run_prepare(self, guild, requester, status, year, now, fresh):
+    @staticmethod
+    def scope_callbacks(target):
+        async def discover(guild,requester,excluded):
+            audience=await ensure_audience(guild,requester,target)
+            return await discover_channels(guild,requester,excluded,audience)
+        def allowed(channel,guild,requester):
+            try:
+                return public_channel(channel,guild,requester,current_audience(guild,requester,target))
+            except PermissionError:
+                return False
+        return discover,allowed
+
+    async def run_prepare(self, guild, requester, status, year, now, fresh, target=None):
         progress = {"total": None, "done": 0, "messages": 0}
         progress_task = asyncio.create_task(self.progress_loop(status, progress))
         try:
-            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh)
+            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh,target)
             progress_task.cancel()
             await asyncio.gather(progress_task, return_exceptions=True)
-            if not self.scope_unchanged(guild, requester, channels, excluded):
+            if not self.scope_unchanged(guild, requester, channels, excluded,target):
                 await status.edit(content="A csatornajogok változtak. Nem mentettem az új állapotot.")
+                return
+            if not stats.messages:
+                await status.edit(content=f"⚠️ 0 üzenet a(z) {len(channels)} vizsgált csatornában/szálban. "
+                                  "Nem mentettem üres összesítést. Futtasd a /wrapped_scope parancsot a kizárások okának ellenőrzéséhez.")
                 return
             await status.edit(content="📊 Beolvasva, mentem az összesítést…")
             await asyncio.to_thread(save_checkpoint, guild.id, stats, {c.id for c in channels}, excluded)
@@ -289,7 +435,8 @@ class Wrapped(commands.Cog):
             extra_note=""
             if config and config["year"]==year:
                 try:
-                    await scan_extras(guild,requester,config,now,set(),discover_channels,public_channel,status,
+                    discover,allowed=self.scope_callbacks(target)
+                    await scan_extras(guild,requester,config,now,set(),discover,allowed,status,
                                       prepare=True,fresh=fresh,
                                       precomputed_chat=stats.days if excluded_ids(config)==excluded else None,
                                       precomputed_channels=channels if excluded_ids(config)==excluded else None)
@@ -298,12 +445,15 @@ class Wrapped(commands.Cog):
                     log.warning("Kiegészítő előkészítés sikertelen: %s",type(exc).__name__)
                     extra_note=" Az alapkártyák mentése sikerült, a bónuszok előkészítése nem; ellenőrizd a konfigurációt/jogokat."
             await status.edit(content=f"✅ {year} Wrapped összesítés mentve {stats.end:%Y.%m.%d. %H:%M}-ig (Budapest). "
-                              f"{_num(stats.messages)} üzenet; {len(channels)} előzmény. "
-                              f"Az eredmény nem lett közzétéve. /wrapped ev:{year} csak az új előzményt olvassa. "
+                              f"{_num(stats.messages)} üzenet; {len(channels)} csatorna/szál. "
+                              + (f"Célcsatorna: #{_safe(target.name)}. " if target is not None else "")
+                              + f"Az eredmény nem lett közzétéve. /wrapped ev:{year} csak az új előzményt olvassa. "
                               "A régi üzenetek szerkesztései, törlései és reakcióváltozásai nem frissülnek a gyors futásban."+extra_note)
         except asyncio.CancelledError:
             await status.edit(content="Az előkészítés megszakadt; nem marad félkész mentés.")
             raise
+        except (PermissionError,asyncio.TimeoutError):
+            await status.edit(content="Nem sikerült ellenőrizni a célcsatorna összes olvasóját. Ellenőrizd a bot Members Intentjét és jogosultságait; próbáld a /wrapped_scope parancsot.")
         except Exception:
             log.exception("Wrapped előkészítés sikertelen")
             await status.edit(content="Az előkészítés sikertelen; a korábbi kész mentés megmarad.")
@@ -315,8 +465,8 @@ class Wrapped(commands.Cog):
     @app_commands.command(name="wrapped_prepare", description="Privát éves előkészítés és mentés, közzététel nélkül.")
     @app_commands.guild_only()
     @app_commands.default_permissions()
-    @app_commands.describe(ev="Év (üresen az aktuális).", ujra="Teljes előzmény újraolvasása.")
-    async def wrapped_prepare(self, interaction: discord.Interaction, ev: int | None = None, ujra: bool = False):
+    @app_commands.describe(ev="Év (üresen az aktuális).", ujra="Teljes előzmény újraolvasása.", cel="A tervezett közzétételi csatorna (alapból ez).")
+    async def wrapped_prepare(self, interaction: discord.Interaction, ev: int | None = None, ujra: bool = False, cel: discord.TextChannel | None = None):
         if not await self.bot.is_owner(interaction.user):
             await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.", ephemeral=True)
             return
@@ -326,6 +476,10 @@ class Wrapped(commands.Cog):
             await interaction.response.send_message("Érvénytelen év.", ephemeral=True)
             return
         guild = interaction.guild
+        target=cel or interaction.channel
+        if not isinstance(target,(discord.TextChannel,discord.Thread)) or not eligible_channel(target,guild,interaction.user):
+            await interaction.response.send_message("Válassz egy olvasható, nem korhatáros célcsatornát.",ephemeral=True)
+            return
         if guild.id in self.jobs:
             await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.", ephemeral=True)
             return
@@ -333,7 +487,7 @@ class Wrapped(commands.Cog):
         try:
             await interaction.response.defer(ephemeral=True)
             status = await interaction.user.send(f"📊 {year} Wrapped előkészítése (privát)…", allowed_mentions=NO_MENTIONS)
-            self.jobs[guild.id] = asyncio.create_task(self.run_prepare(guild,interaction.user,status,year,now,ujra))
+            self.jobs[guild.id] = asyncio.create_task(self.run_prepare(guild,interaction.user,status,year,now,ujra,target))
         except Exception:
             self.jobs.pop(guild.id,None)
             await interaction.edit_original_response(content="Nem tudtam privát üzenetet küldeni. Engedélyezd a DM-eket.")
@@ -343,9 +497,9 @@ class Wrapped(commands.Cog):
     async def progress_loop(self, message, progress):
         while True:
             await asyncio.sleep(PROGRESS_INTERVAL)
-            text = (f"📊 Wrapped készül… {progress['done']}/{progress['total']} előzmény • "
+            text = (f"📊 Wrapped készül… {progress['done']}/{progress['total']} csatorna/szál • "
                     f"{_num(progress['messages'])} beolvasott üzenet"
-                    if progress["total"] is not None else "📊 Csatornák és szálak felderítése…")
+                    if progress["total"] is not None else "📊 Célközönség jogosultságainak ellenőrzése és csatornák felderítése…")
             try:
                 await message.edit(content=text, allowed_mentions=NO_MENTIONS)
             except discord.HTTPException:
@@ -355,11 +509,11 @@ class Wrapped(commands.Cog):
         progress = {"total": None, "done": 0, "messages": 0}
         progress_task = asyncio.create_task(self.progress_loop(status, progress))
         try:
-            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh_scan)
+            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh_scan,destination)
             progress_task.cancel()
             await asyncio.gather(progress_task, return_exceptions=True)
             if not channels or not stats.messages:
-                await status.edit(content="Nincs üzenet a megadott évben az olvasható nyilvános csatornákon.")
+                await status.edit(content="Nincs üzenet a megadott évben a kiválasztott közös csatornákon.")
                 return
             await status.edit(content="📊 Beolvasva, előkészítem a GIF-eket és az infografikákat…")
             # Resolve current names on the event loop; do not make network requests or
@@ -374,19 +528,15 @@ class Wrapped(commands.Cog):
                 member = guild.get_member(uid)
                 if member is not None and isinstance(member.display_name, str):
                     author_names[uid] = member.display_name
-            gif_frames=await collect_gif_frames(stats,guild,requester,channels,public_channel)
+            _,allowed=self.scope_callbacks(destination)
+            gif_frames=await collect_gif_frames(stats,guild,requester,channels,allowed)
             cards = await asyncio.to_thread(
                 render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
                 gif_frames=gif_frames
             )
             # Recheck current permissions immediately before publishing; do not use
             # previously cached data if a channel has since become restricted.
-            def fresh(channel):
-                if isinstance(channel, discord.Thread):
-                    return guild.get_thread(channel.id) or channel
-                return guild.get_channel(channel.id)
-            if ((not private and (not fresh(destination) or not public_channel(fresh(destination),guild,requester)))
-                    or not self.scope_unchanged(guild,requester,channels,excluded)):
+            if not self.scope_unchanged(guild,requester,channels,excluded,destination):
                 await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
                 return
             # The prior text representation doubles as accessible image descriptions;
@@ -456,8 +606,8 @@ class Wrapped(commands.Cog):
         if not 2016 <= year <= now.astimezone(BUDAPEST).year:
             await interaction.response.send_message("2016 és az aktuális év között válassz évet.", ephemeral=True)
             return
-        if not isinstance(destination, (discord.TextChannel, discord.Thread)) or not public_channel(destination,guild,requester):
-            await interaction.response.send_message("A Wrappedet mindenki számára olvasható csatornában indítsd.", ephemeral=True)
+        if not isinstance(destination, (discord.TextChannel, discord.Thread)) or not eligible_channel(destination,guild,requester):
+            await interaction.response.send_message("A Wrappedet az olvasható, nem korhatáros célcsatornában indítsd.", ephemeral=True)
             return
         perms = destination.permissions_for(guild.me)
         can_send = perms.send_messages_in_threads if isinstance(destination, discord.Thread) else perms.send_messages
@@ -482,10 +632,11 @@ class Wrapped(commands.Cog):
         await interaction.edit_original_response(content=f"Elindult a Wrapped: {status.jump_url}")
 
     async def run_extras(self, guild, requester, status, config, now, approved, fresh=False,
-                         precomputed_chat=None, precomputed_channels=None):
+                         precomputed_chat=None, precomputed_channels=None, target=None):
         try:
+            discover,allowed=self.scope_callbacks(target)
             voice,creators,chat_days,names,members,screenshots,shortlist,cutoff = await scan_extras(
-                guild,requester,config,now,approved,discover_channels,public_channel,status,fresh=fresh,
+                guild,requester,config,now,approved,discover,allowed,status,fresh=fresh,
                 precomputed_chat=precomputed_chat,precomputed_channels=precomputed_channels)
             # All optional cards are delivered to the verified bot owner's DM;
             # never into the invoking guild or a different channel.
@@ -528,10 +679,10 @@ class Wrapped(commands.Cog):
         finally:
             self.jobs.pop(guild.id,None)
 
-    async def run_dry_run(self,guild,requester,status,year,now,config,approved,fresh):
+    async def run_dry_run(self,guild,requester,status,year,now,config,approved,fresh,target=None):
         """One reserved job, only ordinary bot DMs, never posts to the guild."""
         try:
-            result=await self.run(guild,requester,None,status,year,now,fresh,private=True,keep_job=True)
+            result=await self.run(guild,requester,target,status,year,now,fresh,private=True,keep_job=True)
             if result is None or config is None:
                 return
             stats,channels,excluded=result
@@ -540,7 +691,7 @@ class Wrapped(commands.Cog):
             same_scope=excluded_ids(config)==excluded
             await self.run_extras(guild,requester,extra_status,config,now,approved,fresh,
                                   precomputed_chat=stats.days if same_scope else None,
-                                  precomputed_channels=channels if same_scope else None)
+                                  precomputed_channels=channels if same_scope else None,target=target)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -552,9 +703,10 @@ class Wrapped(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions()
     @app_commands.describe(ev="Év (üresen az aktuális).", ujra="Teljes előzmény, gyorsítótár nélkül.",
-                           jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.")
+                           jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.",
+                           cel="A tervezett közzétételi csatorna (alapból ez).")
     async def wrapped_dry_run(self,interaction: discord.Interaction,ev: int | None=None,
-                              ujra: bool=False,jovahagyott: str | None=None):
+                              ujra: bool=False,jovahagyott: str | None=None,cel: discord.TextChannel | None=None):
         if not await self.bot.is_owner(interaction.user):
             await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
             return
@@ -573,6 +725,10 @@ class Wrapped(commands.Cog):
             await interaction.response.send_message("Hibás Wrapped konfiguráció vagy üzenet-ID.",ephemeral=True)
             return
         guild=interaction.guild
+        target=cel or interaction.channel
+        if not isinstance(target,(discord.TextChannel,discord.Thread)) or not eligible_channel(target,guild,interaction.user):
+            await interaction.response.send_message("Válassz egy olvasható, nem korhatáros célcsatornát.",ephemeral=True)
+            return
         if guild.id in self.jobs:
             await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.",ephemeral=True)
             return
@@ -580,7 +736,7 @@ class Wrapped(commands.Cog):
         try:
             await interaction.response.defer(ephemeral=True)
             status=await interaction.user.send(f"📊 {year} Wrapped előnézete készül… (Csak neked.)",allowed_mentions=NO_MENTIONS)
-            self.jobs[guild.id]=asyncio.create_task(self.run_dry_run(guild,interaction.user,status,year,now,config,approved,ujra))
+            self.jobs[guild.id]=asyncio.create_task(self.run_dry_run(guild,interaction.user,status,year,now,config,approved,ujra,target))
         except Exception:
             self.jobs.pop(guild.id,None)
             await interaction.edit_original_response(content="Nem tudtam DM-et küldeni. Engedélyezd a privát üzeneteket.")
@@ -590,8 +746,8 @@ class Wrapped(commands.Cog):
     @app_commands.command(name="wrapped_extras", description="Privát bónusz infografikák a konfigurált forrásokból.")
     @app_commands.guild_only()
     @app_commands.default_permissions()
-    @app_commands.describe(ev="Év (a konfiguráció éve).", jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.", ujra="Teljes előzmény, gyorsítótár nélkül.")
-    async def wrapped_extras(self, interaction: discord.Interaction, ev: int | None = None, jovahagyott: str | None = None, ujra: bool = False):
+    @app_commands.describe(ev="Év (a konfiguráció éve).", jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.", ujra="Teljes előzmény, gyorsítótár nélkül.", cel="A tervezett közzétételi csatorna (alapból ez).")
+    async def wrapped_extras(self, interaction: discord.Interaction, ev: int | None = None, jovahagyott: str | None = None, ujra: bool = False, cel: discord.TextChannel | None = None):
         if not await self.bot.is_owner(interaction.user):
             await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
             return
@@ -610,6 +766,10 @@ class Wrapped(commands.Cog):
             await interaction.response.send_message("Jövőbeli év.",ephemeral=True)
             return
         guild=interaction.guild
+        target=cel or interaction.channel
+        if not isinstance(target,(discord.TextChannel,discord.Thread)) or not eligible_channel(target,guild,interaction.user):
+            await interaction.response.send_message("Válassz egy olvasható, nem korhatáros célcsatornát.",ephemeral=True)
+            return
         if guild.id in self.jobs:
             await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.",ephemeral=True)
             return
@@ -617,12 +777,39 @@ class Wrapped(commands.Cog):
         try:
             await interaction.response.defer(ephemeral=True)
             status=await interaction.user.send("📊 Privát Wrapped bónuszkártyák készülnek…",allowed_mentions=NO_MENTIONS)
-            self.jobs[guild.id]=asyncio.create_task(self.run_extras(guild,interaction.user,status,config,now,approved,ujra))
+            self.jobs[guild.id]=asyncio.create_task(self.run_extras(guild,interaction.user,status,config,now,approved,ujra,target=target))
         except Exception:
             self.jobs.pop(guild.id,None)
             await interaction.edit_original_response(content="Nem tudtam DM-et küldeni. Engedélyezd a privát üzeneteket.")
             return
         await interaction.edit_original_response(content="Elindult. A kártyákat csak te kapod meg DM-ben.")
+
+    @app_commands.command(name="wrapped_scope",description="Privát csatornalista és kizárási okok, üzenetbeolvasás nélkül.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    @app_commands.describe(cel="A tervezett közzétételi csatorna (alapból ez).")
+    async def wrapped_scope(self,interaction:discord.Interaction,cel:discord.TextChannel | None=None):
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
+            return
+        target=cel or interaction.channel
+        if not isinstance(target,(discord.TextChannel,discord.Thread)) or not eligible_channel(target,interaction.guild,interaction.user):
+            await interaction.response.send_message("Válassz egy olvasható, nem korhatáros célcsatornát.",ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            report=await scope_diagnostic(interaction.guild,interaction.user,target,excluded_ids(load_config()))
+            with BytesIO(report.encode("utf-8")) as buf:
+                attachment=discord.File(buf,filename="wrapped-scope.txt")
+                try:
+                    await interaction.user.send("A Wrapped csatornaszűrésének részletei. Egyetlen üzenetet sem olvastam be.",
+                                                file=attachment,allowed_mentions=NO_MENTIONS)
+                finally:
+                    attachment.close()
+        except (discord.HTTPException,PermissionError,asyncio.TimeoutError,ValueError,TypeError,KeyError,OSError):
+            await interaction.edit_original_response(content="A lista nem készült el; ellenőrizd a bot taglistához való hozzáférését és engedélyezd a DM-eket.")
+            return
+        await interaction.edit_original_response(content="A csatornák és kizárási okok listáját DM-ben küldtem.")
 
     @app_commands.command(name="wrapped_cancel", description="Folyamatban lévő éves összefoglaló leállítása.")
     @app_commands.guild_only()

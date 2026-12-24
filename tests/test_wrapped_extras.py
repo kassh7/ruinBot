@@ -181,6 +181,7 @@ class TestCheckpointCog(unittest.IsolatedAsyncioTestCase):
         interaction.response.defer=AsyncMock()
         interaction.response.send_message=AsyncMock()
         interaction.edit_original_response=AsyncMock()
+        interaction.channel=normal
         interaction.channel.send=AsyncMock()
         with patch("cogs.wrapped.load_checkpoint",return_value=None),patch("cogs.wrapped.save_checkpoint") as save:
             await Wrapped.wrapped_prepare.callback(cog,interaction,2026)

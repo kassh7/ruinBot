@@ -138,6 +138,9 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
         cog=Wrapped(bot)
         interaction=MagicMock()
         interaction.guild=mock_guild()
+        channel=mock_channel(10)
+        interaction.guild.text_channels=[channel]
+        interaction.channel=channel
         interaction.response.send_message=AsyncMock()
         interaction.response.defer=AsyncMock()
         interaction.edit_original_response=AsyncMock()
