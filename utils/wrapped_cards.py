@@ -130,9 +130,9 @@ def emoji_label(value):
 
 
 class Card:
-    def __init__(self, number, title, year, scope):
+    def __init__(self, number, title, year, scope, total=10, footer=None):
         self.number = number
-        self.accent = PALETTES[number - 1]
+        self.accent = PALETTES[(number - 1) % len(PALETTES)]
         self.image = space_background(number)
         self.d = ImageDraw.Draw(self.image)
         # Original clean chapter layout, with a single monochrome doodle
@@ -146,8 +146,8 @@ class Card:
         self.d.line((56,280,1024,280), fill="#494E68", width=2)
         self.d.line((56,1250,1024,1250), fill="#494E68", width=2)
         self.text(56,1265,scope,20,False,MUTED,830)
-        self.text(56,1296,"Nyilvános előzmények • botüzenetek nélkül • űrfotó: NASA/JPL",18,False,MUTED,830)
-        self.text(900,1264,f"{number:02}/10",30,True,self.accent,124)
+        self.text(56,1296,footer or "Nyilvános előzmények • botüzenetek nélkül • űrfotó: NASA/JPL",18,False,MUTED,830)
+        self.text(900,1264,f"{number:02}/{total:02}",30,True,self.accent,124)
 
     def text(self,x,y,value,size=34,bold=False,color=INK,width=968):
         value=clean(value)
@@ -194,12 +194,14 @@ class Card:
         return result
 
 
-def render_cards(stats, guild_id, channel_count, channels, authors):
+def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None):
     """IDs resolved on the event loop; rendering itself is CPU-only."""
     year=stats.year
     scope=f"{channel_count} előzmény • Budapest"
     if stats.end < datetime(year+1,1,1,tzinfo=BUDAPEST):
         scope+=f" • {stats.end:%m.%d. %H:%M}-ig"
+    if checkpoint_cutoff is not None:
+        scope+=f" • mentett előzmény: {checkpoint_cutoff:%m.%d. %H:%M}-ig"
     channel=lambda cid: "#"+channels.get(cid,f"csatorna {cid}")
     author=lambda uid: "@"+authors.get(uid,f"tag {uid}")
     cards=[]
@@ -267,7 +269,7 @@ def render_cards(stats, guild_id, channel_count, channels, authors):
     c.rows([(f"H{i}  ·  {channel(cid)}",f"{num(n)} reakció",n)
             for i,(n,_,cid) in enumerate(stats.reaction_hall(),1)],360,154)
     c.text(56,1155,"H1–H5: ugrólinkek az összefoglaló alatt.",26,False,MUTED)
-    c.text(56,1190,"Reakciók a beolvasás időpontjában.",25,False,MUTED)
+    c.text(56,1190,"Reakciók az eredeti beolvasás idején; régi adatok nem frissültek." if checkpoint_cutoff else "Reakciók a beolvasás időpontjában.",25,False,MUTED)
 
     c=new("A legkaotikusabb nap")
     busy=stats.busiest_day()

@@ -11,6 +11,10 @@ from discord.ext import commands
 
 from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, Sample, WrappedStats, ranked
 from utils.wrapped_cards import render_cards
+from utils.wrapped_extras import load_config, excluded_ids, approved_ids
+from utils.wrapped_extra_scan import scan_extras
+from utils.wrapped_extra_cards import render_extra_cards
+from utils.wrapped_checkpoint import load_checkpoint, save_checkpoint
 from utils.wordcloud import BUDAPEST
 
 log = logging.getLogger(__name__)
@@ -28,6 +32,8 @@ def public_channel(channel, guild, requester):
         if parent is None or not public_channel(parent, guild, requester):
             return False
     else:
+        if getattr(channel, "is_nsfw", lambda: False)() is True:
+            return False
         everyone = channel.permissions_for(guild.default_role)
         if not (everyone.view_channel and everyone.read_message_history):
             return False
@@ -43,12 +49,18 @@ def public_channel(channel, guild, requester):
     return True
 
 
-async def discover_channels(guild, requester):
+async def discover_channels(guild, requester, excluded=()):
     """Discover only public text/voice chats and public forum/thread posts."""
     seen = {}
+    excluded = set(excluded)
+
+    def allowed(channel):
+        return (channel.id not in excluded
+                and (not isinstance(channel, discord.Thread) or channel.parent_id not in excluded)
+                and public_channel(channel, guild, requester))
 
     def add(channel):
-        if hasattr(channel, "history") and public_channel(channel, guild, requester):
+        if hasattr(channel, "history") and allowed(channel):
             seen[channel.id] = channel
 
     parents = [*guild.text_channels, *guild.voice_channels, *guild.forums]
@@ -57,7 +69,7 @@ async def discover_channels(guild, requester):
     for thread in await guild.active_threads():
         add(thread)
     for channel in parents:
-        if not hasattr(channel, "archived_threads") or not public_channel(channel, guild, requester):
+        if not hasattr(channel, "archived_threads") or not allowed(channel):
             continue
         # The default enumerates public archived threads; forums have no private argument.
         async for thread in channel.archived_threads(limit=None):
@@ -210,8 +222,9 @@ class Wrapped(commands.Cog):
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
 
-    async def scan(self, guild, requester, stats, progress):
-        channels = await discover_channels(guild, requester)
+    async def scan(self, guild, requester, stats, progress, channels=None, previous_ids=(), cutoff=None):
+        if channels is None:
+            channels = await discover_channels(guild, requester, excluded_ids(load_config()))
         progress["total"] = len(channels)
         semaphore = asyncio.Semaphore(CONCURRENCY)
 
@@ -219,11 +232,16 @@ class Wrapped(commands.Cog):
             async with semaphore:
                 # Read only requested + previous year. A one-ms margin captures the lower
                 # boundary, then the aggregator enforces exact half-open local dates.
+                lower = cutoff if channel.id in previous_ids else stats.previous_start
+                if lower >= stats.end:
+                    progress["done"] += 1
+                    return
                 async for message in channel.history(
-                    limit=None, after=stats.previous_start - timedelta(milliseconds=1),
+                    limit=None, after=lower - timedelta(milliseconds=1),
                     before=stats.end, oldest_first=False,
                 ):
-                    stats.add(sample_from_message(message, channel))
+                    if message.created_at >= lower:
+                        stats.add(sample_from_message(message, channel))
                     progress["messages"] += 1
                     if progress["messages"] % 100 == 0:
                         await asyncio.sleep(0)
@@ -234,6 +252,92 @@ class Wrapped(commands.Cog):
             for channel in channels:
                 group.create_task(worker(channel))
         return channels
+
+    async def calculate(self, guild, requester, year, now, progress, use_cache=True):
+        excluded = excluded_ids(load_config())
+        channels = await discover_channels(guild, requester, excluded)
+        ids = {c.id for c in channels}
+        cached = await asyncio.to_thread(load_checkpoint, guild.id, year, now, ids, excluded) if use_cache else None
+        stats, previous_ids, cutoff = cached if cached else (WrappedStats(year, now), set(), None)
+        await self.scan(guild, requester, stats, progress, channels, previous_ids, cutoff)
+        return stats, channels, excluded, cutoff
+
+    @staticmethod
+    def scope_unchanged(guild, requester, channels, excluded):
+        if excluded != excluded_ids(load_config()):
+            return False
+        for c in channels:
+            fresh = (guild.get_thread(c.id) or c) if isinstance(c, discord.Thread) else guild.get_channel(c.id)
+            if fresh is None or not public_channel(fresh, guild, requester):
+                return False
+        return True
+
+    async def run_prepare(self, guild, requester, status, year, now, fresh):
+        progress = {"total": None, "done": 0, "messages": 0}
+        progress_task = asyncio.create_task(self.progress_loop(status, progress))
+        try:
+            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh)
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
+            if not self.scope_unchanged(guild, requester, channels, excluded):
+                await status.edit(content="A csatornajogok változtak. Nem mentettem az új állapotot.")
+                return
+            await status.edit(content="📊 Beolvasva, mentem az összesítést…")
+            await asyncio.to_thread(save_checkpoint, guild.id, stats, {c.id for c in channels}, excluded)
+            config=load_config()
+            extra_note=""
+            if config and config["year"]==year:
+                try:
+                    await scan_extras(guild,requester,config,now,set(),discover_channels,public_channel,status,
+                                      prepare=True,fresh=fresh,
+                                      precomputed_chat=stats.days if excluded_ids(config)==excluded else None,
+                                      precomputed_channels=channels if excluded_ids(config)==excluded else None)
+                    extra_note=" A voice/forrás/utazás összesítése is mentve. A képernyőképek később kerülnek ellenőrzésre."
+                except Exception as exc:
+                    log.warning("Kiegészítő előkészítés sikertelen: %s",type(exc).__name__)
+                    extra_note=" Az alapkártyák mentése sikerült, a bónuszok előkészítése nem; ellenőrizd a konfigurációt/jogokat."
+            await status.edit(content=f"✅ {year} Wrapped összesítés mentve {stats.end:%Y.%m.%d. %H:%M}-ig (Budapest). "
+                              f"{_num(stats.messages)} üzenet; {len(channels)} előzmény. "
+                              f"Az eredmény nem lett közzétéve. /wrapped ev:{year} csak az új előzményt olvassa. "
+                              "A régi üzenetek szerkesztései, törlései és reakcióváltozásai nem frissülnek a gyors futásban."+extra_note)
+        except asyncio.CancelledError:
+            await status.edit(content="Az előkészítés megszakadt; nem marad félkész mentés.")
+            raise
+        except Exception:
+            log.exception("Wrapped előkészítés sikertelen")
+            await status.edit(content="Az előkészítés sikertelen; a korábbi kész mentés megmarad.")
+        finally:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
+            self.jobs.pop(guild.id, None)
+
+    @app_commands.command(name="wrapped_prepare", description="Privát éves előkészítés és mentés, közzététel nélkül.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    @app_commands.describe(ev="Év (üresen az aktuális).", ujra="Teljes előzmény újraolvasása.")
+    async def wrapped_prepare(self, interaction: discord.Interaction, ev: int | None = None, ujra: bool = False):
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.", ephemeral=True)
+            return
+        now = datetime.now(timezone.utc)
+        year = ev if ev is not None else now.astimezone(BUDAPEST).year
+        if not 2016 <= year <= now.astimezone(BUDAPEST).year:
+            await interaction.response.send_message("Érvénytelen év.", ephemeral=True)
+            return
+        guild = interaction.guild
+        if guild.id in self.jobs:
+            await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.", ephemeral=True)
+            return
+        self.jobs[guild.id] = None
+        try:
+            await interaction.response.defer(ephemeral=True)
+            status = await interaction.user.send(f"📊 {year} Wrapped előkészítése (privát)…", allowed_mentions=NO_MENTIONS)
+            self.jobs[guild.id] = asyncio.create_task(self.run_prepare(guild,interaction.user,status,year,now,ujra))
+        except Exception:
+            self.jobs.pop(guild.id,None)
+            await interaction.edit_original_response(content="Nem tudtam privát üzenetet küldeni. Engedélyezd a DM-eket.")
+            return
+        await interaction.edit_original_response(content="Elindult a privát előkészítés. A folyamatot DM-ben követheted.")
 
     async def progress_loop(self, message, progress):
         while True:
@@ -246,12 +350,11 @@ class Wrapped(commands.Cog):
             except discord.HTTPException:
                 log.info("Wrapped folyamatjelző nem frissíthető")
 
-    async def run(self, guild, requester, destination, status, year, now):
+    async def run(self, guild, requester, destination, status, year, now, fresh_scan=False):
         progress = {"total": None, "done": 0, "messages": 0}
         progress_task = asyncio.create_task(self.progress_loop(status, progress))
         try:
-            stats = WrappedStats(year, now)
-            channels = await self.scan(guild, requester, stats, progress)
+            stats, channels, excluded, cutoff = await self.calculate(guild, requester, year, now, progress, not fresh_scan)
             progress_task.cancel()
             await asyncio.gather(progress_task, return_exceptions=True)
             if not channels or not stats.messages:
@@ -271,7 +374,7 @@ class Wrapped(commands.Cog):
                 if member is not None and isinstance(member.display_name, str):
                     author_names[uid] = member.display_name
             cards = await asyncio.to_thread(
-                render_cards, stats, guild.id, len(channels), channel_names, author_names
+                render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff
             )
             # Recheck current permissions immediately before publishing; do not use
             # previously cached data if a channel has since become restricted.
@@ -280,7 +383,7 @@ class Wrapped(commands.Cog):
                     return guild.get_thread(channel.id) or channel
                 return guild.get_channel(channel.id)
             if (not fresh(destination) or not public_channel(fresh(destination),guild,requester)
-                    or any(fresh(c) is None or not public_channel(fresh(c),guild,requester) for c in channels)):
+                    or not self.scope_unchanged(guild,requester,channels,excluded)):
                 await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
                 return
             # The prior text representation doubles as accessible image descriptions;
@@ -308,6 +411,8 @@ class Wrapped(commands.Cog):
             content = f"**Szerver Wrapped {year}**"
             if links:
                 content += "\nUgrólinkek: " + " · ".join(links)
+            if cutoff is not None:
+                content += f"\nElőzetes összesítés: {cutoff:%Y.%m.%d. %H:%M}; a régi törlések, szerkesztések és reakcióváltozások nem frissültek."
             try:
                 await status.edit(content=content, attachments=attachments,
                                   suppress=True, allowed_mentions=NO_MENTIONS)
@@ -335,8 +440,8 @@ class Wrapped(commands.Cog):
     @app_commands.command(name="wrapped", description="Szerver Wrapped: éves statisztika a nyilvános csatornákból.")
     @app_commands.guild_only()
     @app_commands.default_permissions()
-    @app_commands.describe(ev="Év (üresen az aktuális év).")
-    async def wrapped(self, interaction: discord.Interaction, ev: int | None = None):
+    @app_commands.describe(ev="Év (üresen az aktuális év).", ujra="Teljes előzmény újraolvasása, gyorsítótár nélkül.")
+    async def wrapped(self, interaction: discord.Interaction, ev: int | None = None, ujra: bool = False):
         guild, requester, destination = interaction.guild, interaction.user, interaction.channel
         if not await self.bot.is_owner(requester):
             await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.", ephemeral=True)
@@ -363,13 +468,95 @@ class Wrapped(commands.Cog):
             # Ordinary bot message (not interaction webhook): edits work after 15 min.
             status = await destination.send(f"📊 {year} Wrapped készül… csatornák felderítése.",
                                             allowed_mentions=NO_MENTIONS)
-            self.jobs[guild.id] = asyncio.create_task(self.run(guild,requester,destination,status,year,now))
+            self.jobs[guild.id] = asyncio.create_task(self.run(guild,requester,destination,status,year,now,ujra))
         except Exception:
             self.jobs.pop(guild.id, None)
             log.exception("Wrapped indítása sikertelen")
             await interaction.edit_original_response(content="Nem sikerült elindítani a Wrappedet.")
             return
         await interaction.edit_original_response(content=f"Elindult a Wrapped: {status.jump_url}")
+
+    async def run_extras(self, guild, requester, status, config, now, approved, fresh=False):
+        try:
+            voice,creators,chat_days,names,members,screenshots,shortlist,cutoff = await scan_extras(
+                guild,requester,config,now,approved,discover_channels,public_channel,status,fresh=fresh)
+            # All optional cards are delivered to the verified bot owner's DM;
+            # never into the invoking guild or a different channel.
+            await status.edit(content="📊 Privát Wrapped: rajzolom a kártyákat…")
+            bundles=await asyncio.to_thread(render_extra_cards,config,now,voice,creators,chat_days,names,members,screenshots,cutoff)
+            files=[discord.File(buf,filename=name,description=alt) for name,buf,alt in bundles]
+            content="**Privát Wrapped bónuszkártyák** — ellenőrzésre, kézi megosztásra."
+            if cutoff is not None:
+                content+=f"\nMentett összesítés: {cutoff:%Y.%m.%d. %H:%M}; a régi törlések és szerkesztések nem frissültek."
+            if config.get("voice_log") and voice is None:
+                content+="\nNem találtam felismerhető voice belépést. A voice kártyák kimaradtak."
+            if config.get("screenshot_thread"):
+                if not approved:
+                    content+="\nKépernyőképek: ellenőrizd az alábbi jelölteket (személyes adatok is!), majd futtasd újra a parancsot a jóváhagyott üzenet-ID-kkel."
+                if shortlist:
+                    rows=[f"[{mid}]({jump(guild.id,config['screenshot_thread'],mid)}) · {count} reakció"
+                          for mid,count in shortlist]
+                    content+="\n"+ "\n".join(rows)
+                else:
+                    content+="\nNincs megfelelő képernyőkép-jelölt."
+            try:
+                # Long shortlist is sent separately, still owner-only; Discord has
+                # a 2000-character message limit.
+                if len(content)>1900:
+                    await status.edit(content="**Privát Wrapped bónuszkártyák**", attachments=files, allowed_mentions=NO_MENTIONS)
+                    for i in range(0,len(content.splitlines()),10):
+                        await requester.send("\n".join(content.splitlines()[i:i+10]),allowed_mentions=NO_MENTIONS,suppress_embeds=True)
+                else:
+                    await status.edit(content=content,attachments=files,suppress=True,allowed_mentions=NO_MENTIONS)
+            finally:
+                for f in files:
+                    f.close()
+        except asyncio.CancelledError:
+            await status.edit(content="A privát Wrapped megszakadt.")
+            raise
+        except Exception as exc:
+            # No raw/private content, URLs or attachment names in logs.
+            log.warning("Privát Wrapped sikertelen: %s",type(exc).__name__)
+            await status.edit(content="A privát Wrapped nem készült el. Ellenőrizd a csatorna-ID-ket, jogokat és a jóváhagyott üzenet-ID-ket.")
+        finally:
+            self.jobs.pop(guild.id,None)
+
+    @app_commands.command(name="wrapped_extras", description="Privát bónusz infografikák a konfigurált forrásokból.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    @app_commands.describe(ev="Év (a konfiguráció éve).", jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.", ujra="Teljes előzmény, gyorsítótár nélkül.")
+    async def wrapped_extras(self, interaction: discord.Interaction, ev: int | None = None, jovahagyott: str | None = None, ujra: bool = False):
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
+            return
+        try:
+            config=load_config()
+            approved=approved_ids(jovahagyott)
+            if not config or (ev is not None and ev!=config["year"]):
+                raise ValueError("Missing or mismatched config")
+            if approved and not config.get("screenshot_thread"):
+                raise ValueError("No screenshot source")
+        except (ValueError,TypeError,KeyError,OSError):
+            await interaction.response.send_message("Hiányzó/hibás usr/wrapped_extras.json vagy üzenet-ID.",ephemeral=True)
+            return
+        now=datetime.now(timezone.utc)
+        if config["year"]>now.astimezone(BUDAPEST).year:
+            await interaction.response.send_message("Jövőbeli év.",ephemeral=True)
+            return
+        guild=interaction.guild
+        if guild.id in self.jobs:
+            await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.",ephemeral=True)
+            return
+        self.jobs[guild.id]=None
+        try:
+            await interaction.response.defer(ephemeral=True)
+            status=await interaction.user.send("📊 Privát Wrapped bónuszkártyák készülnek…",allowed_mentions=NO_MENTIONS)
+            self.jobs[guild.id]=asyncio.create_task(self.run_extras(guild,interaction.user,status,config,now,approved,ujra))
+        except Exception:
+            self.jobs.pop(guild.id,None)
+            await interaction.edit_original_response(content="Nem tudtam DM-et küldeni. Engedélyezd a privát üzeneteket.")
+            return
+        await interaction.edit_original_response(content="Elindult. A kártyákat csak te kapod meg DM-ben.")
 
     @app_commands.command(name="wrapped_cancel", description="Folyamatban lévő éves összefoglaló leállítása.")
     @app_commands.guild_only()
