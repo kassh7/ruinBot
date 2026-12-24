@@ -371,7 +371,7 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task,return_exceptions=True)
 
-    async def test_command_starts_an_ordinary_message_and_rejects_duplicate(self):
+    async def test_command_starts_private_status_and_rejects_duplicate(self):
         bot = MagicMock()
         bot.is_owner = AsyncMock(return_value=True)
         cog = Wrapped(bot)
@@ -388,18 +388,19 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_message = AsyncMock()
         interaction.edit_original_response = AsyncMock()
         status = AsyncMock()
-        status.jump_url = "https://discord.com/channels/42/10/123"
-        channel.send.return_value = status
-        await Wrapped.wrapped.callback(cog,interaction,2026)
-        task = cog.jobs[guild.id]
-        await Wrapped.wrapped.callback(cog,interaction,2026)
+        interaction.user.send = AsyncMock(return_value=status)
+        with patch("cogs.wrapped.load_config",return_value=None),patch("cogs.wrapped.load_checkpoint",return_value=None),patch("cogs.wrapped.save_checkpoint"):
+            await Wrapped.wrapped.callback(cog,interaction,2026)
+            task = cog.jobs[guild.id]
+            await Wrapped.wrapped.callback(cog,interaction,2026)
+            channel.send.assert_not_awaited()
+            interaction.user.send.assert_awaited_once()
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+            interaction.response.send_message.assert_awaited_once()
+            await task
         channel.send.assert_awaited_once()
-        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
-        interaction.response.send_message.assert_awaited_once()
-        await task
-        self.assertEqual(len(status.edit.call_args.kwargs["attachments"]),10)
-        for file in status.edit.call_args.kwargs["attachments"]:
-            file.close()
+        self.assertEqual(len(channel.send.call_args.kwargs["files"]),10)
+        self.assertTrue(channel.send.call_args.args[0].startswith("**Szerver Wrapped 2026**"))
         self.assertEqual(cog.jobs,{})
 
     async def test_cancelled_scan_never_publishes_recap(self):

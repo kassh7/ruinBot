@@ -483,7 +483,7 @@ class Wrapped(commands.Cog):
             except discord.HTTPException:
                 log.info("Wrapped folyamatjelző nem frissíthető")
 
-    async def run(self, guild, requester, destination, status, year, now, fresh_scan=False, private=False, keep_job=False):
+    async def run(self, guild, requester, destination, status, year, now, fresh_scan=False, private=False, keep_job=False, package=False):
         progress = {"total": None, "done": 0, "messages": 0}
         progress_task = asyncio.create_task(self.progress_loop(status, progress))
         try:
@@ -523,6 +523,16 @@ class Wrapped(commands.Cog):
                 collect_gif_frames(stats,guild,requester,channels,gif_preview_channel),
                 collect_asset_frames(stats),
             )
+            if package and hall_entries:
+                async def unchanged():
+                    return await self.scope_unchanged(guild,requester,channels,excluded,destination)
+                review=HallReview(guild,requester,year,wrapped_scope_label(stats,len(channels),cutoff),
+                    channel_names,hall_candidates,channels,cutoff,can_scan_channel,unchanged,
+                    require_confirmation=True,initial_exclusions=hall_exclusions)
+                await status.edit(content="📊 Hall of Fame: ellenőrizd és hagyd jóvá a válogatást a következő DM-ben.")
+                await review.send(hall_entries)
+                hall_entries,hall_exclusions=await review.wait_confirmation()
+                await status.edit(content="📊 Rajzolom a végleges infografikákat…")
             cards = await asyncio.to_thread(
                 render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
                 gif_frames=gif_frames, hall_entries=hall_entries, asset_frames=asset_frames
@@ -536,7 +546,7 @@ class Wrapped(commands.Cog):
             # The prior text representation doubles as accessible image descriptions;
             # only the infographic cards and clickable references appear in the chat.
             alt = build_embed(stats, guild.id, len(channels), author_names, hall_entries=hall_entries)
-            attachments = []
+            bundles = []
             for i, card in enumerate(cards, 1):
                 field = alt.fields[i-1]
                 desc = f"{field.name}: {field.value}"
@@ -544,8 +554,7 @@ class Wrapped(commands.Cog):
                     author_names.get(int(match.group(1)), f"tag {match.group(1)}")), desc)
                 desc = re.sub(r"<#(\d+)>", lambda match: "#" + _safe(
                     channel_names.get(int(match.group(1)), f"csatorna {match.group(1)}")), desc)
-                attachments.append(discord.File(card, filename=f"wrapped-{i:02}.png",
-                                                description=desc[:1024]))
+                bundles.append((f"wrapped-{i:02}.png",card.getvalue(),desc[:1024]))
             links = []
             for i, (_, mid, cid) in enumerate((entry.hit for entry in hall_entries), 1):
                 links.append(f"[H{i}]({jump(guild.id, cid, mid)})")
@@ -555,9 +564,16 @@ class Wrapped(commands.Cog):
             for i, (key, n) in enumerate([(k,n) for k,n in ranked(stats.gifs,3) if n>1], 1):
                 mid, cid = stats.gif_example[key]
                 links.append(f"[G{i}]({jump(guild.id, cid, mid)})")
-            content = f"**Szerver Wrapped {year}**" + (" (privát előnézet)" if private else "")
+            content = f"**Szerver Wrapped {year}**"
+            if package:
+                if links:
+                    content += "\nUgrólinkek: " + " · ".join(links)
+                return stats,channels,excluded,content,bundles,hall_exclusions
+            if private:
+                content+=" (privát előnézet)"
             if links:
                 content += "\nUgrólinkek: " + " · ".join(links)
+            attachments=[discord.File(BytesIO(data),filename=name,description=desc) for name,data,desc in bundles]
             if cutoff is not None:
                 content += f"\nElőzetes összesítés: {cutoff:%Y.%m.%d. %H:%M}; a régi törlések, szerkesztések és reakcióváltozások nem frissültek."
             if private:
@@ -578,6 +594,8 @@ class Wrapped(commands.Cog):
                 except (discord.HTTPException,PermissionError,ValueError):
                     log.warning("Hall of Fame ellenőrzőnézet nem küldhető")
             return stats,channels,excluded
+        except TimeoutError:
+            await status.edit(content="Az ellenőrzés lejárt. Nem tettem közzé a Wrappedet.")
         except asyncio.CancelledError:
             try:
                 await status.edit(content="A Wrapped beolvasása megszakadt. Nem készült részleges eredmény.")
@@ -625,24 +643,39 @@ class Wrapped(commands.Cog):
         self.jobs[guild.id] = None  # reserve before first await
         try:
             await interaction.response.defer(ephemeral=True)
-            # Ordinary bot message (not interaction webhook): edits work after 15 min.
-            status = await destination.send(f"📊 {year} Wrapped készül… csatornák felderítése.",
+            config=load_config()
+            config=config if config and config["year"]==year else None
+            # Progress and approvals are always ordinary bot DMs, not public posts.
+            status = await requester.send(f"📊 {year} Wrapped készül… a végleges kártyákat a(z) #{destination.name} csatornába küldöm.",
                                             allowed_mentions=NO_MENTIONS)
-            self.jobs[guild.id] = asyncio.create_task(self.run(guild,requester,destination,status,year,now,ujra))
+            self.jobs[guild.id] = asyncio.create_task(self.run_package(guild,requester,status,year,now,config,set(),ujra,destination))
         except Exception:
             self.jobs.pop(guild.id, None)
             log.exception("Wrapped indítása sikertelen")
             await interaction.edit_original_response(content="Nem sikerült elindítani a Wrappedet.")
             return
-        await interaction.edit_original_response(content=f"Elindult a Wrapped: {status.jump_url}")
+        await interaction.edit_original_response(content="Elindult. A folyamatot és a jóváhagyást DM-ben kapod; a csatornába csak a végleges Wrapped kerül.")
 
     async def run_extras(self, guild, requester, status, config, now, approved, fresh=False,
-                         precomputed_chat=None, precomputed_channels=None, target=None, persist=False):
+                         precomputed_chat=None, precomputed_channels=None, target=None, persist=False, package=False):
         try:
             discover,allowed=self.scope_callbacks(target)
             voice,creators,chat_days,names,members,screenshots,shortlist,cutoff = await scan_extras(
                 guild,requester,config,now,approved,discover,allowed,status,fresh=fresh,
                 precomputed_chat=precomputed_chat,precomputed_channels=precomputed_channels,persist=persist)
+            if package:
+                if config.get("screenshot_thread") and not approved and shortlist:
+                    await status.edit(content="📊 Képernyőképek: hagyd jóvá vagy utasítsd el a következő DM-ekben.")
+                    review=await send_screenshot_review(guild,requester,config,now,shortlist,resolve_channel,
+                                                        return_selection=True)
+                    if review is not None:
+                        screenshots=await review.wait_selection()
+                # Assemble all bonus cards in one pass so pagination includes
+                # the approved screenshot card and never contains the original crop.
+                await status.edit(content="📊 Rajzolom a végleges bónuszkártyákat…")
+                bundles=await asyncio.to_thread(render_extra_cards,config,now,voice,creators,chat_days,
+                                                names,members,screenshots,cutoff)
+                return [(name,buf.getvalue(),alt) for name,buf,alt in bundles]
             # All optional cards are delivered to the verified bot owner's DM;
             # never into the invoking guild or a different channel.
             await status.edit(content="📊 Privát Wrapped: rajzolom a kártyákat…")
@@ -680,27 +713,85 @@ class Wrapped(commands.Cog):
         except Exception as exc:
             # No raw/private content, URLs or attachment names in logs.
             log.warning("Privát Wrapped sikertelen: %s",type(exc).__name__)
+            if package:
+                raise
             await status.edit(content="A privát Wrapped nem készült el. Ellenőrizd a csatorna-ID-ket, jogokat és a jóváhagyott üzenet-ID-ket.")
         finally:
-            self.jobs.pop(guild.id,None)
+            if not package:
+                self.jobs.pop(guild.id,None)
 
     async def run_dry_run(self,guild,requester,status,year,now,config,approved,fresh,target=None):
-        """One reserved job, persist aggregates and deliver results only in DMs."""
+        await self.run_package(guild,requester,status,year,now,config,approved,fresh,None)
+
+    async def run_package(self,guild,requester,status,year,now,config,approved,fresh,destination):
+        """One private review flow. The sole destination difference is final delivery."""
+        extra_status=None
+        published=0
         try:
-            result=await self.run(guild,requester,target,status,year,now,fresh,private=True,keep_job=True)
-            if result is None or config is None:
+            result=await self.run(guild,requester,destination,status,year,now,fresh,
+                                  private=True,keep_job=True,package=True)
+            if result is None:
                 return
-            stats,channels,excluded=result
-            extra_status=await requester.send("📊 Privát Wrapped: bónuszkártyák készülnek…",allowed_mentions=NO_MENTIONS)
-            # Reuse the already computed public chat activity in the trip card.
-            same_scope=excluded_ids(config)==excluded
-            await self.run_extras(guild,requester,extra_status,config,now,approved,fresh,
-                                  precomputed_chat=stats.days if same_scope else None,
-                                  precomputed_channels=channels if same_scope else None,target=target,persist=True)
+            stats,channels,excluded,content,main,hall_exclusions=result
+            extras=[]
+            if config:
+                extra_status=await requester.send("📊 Privát Wrapped: bónuszkártyák készülnek…",allowed_mentions=NO_MENTIONS)
+                same_scope=excluded_ids(config)==excluded
+                extras=await self.run_extras(guild,requester,extra_status,config,now,approved,fresh,
+                        precomputed_chat=stats.days if same_scope else None,
+                        precomputed_channels=channels if same_scope else None,target=destination,persist=True,package=True)
+            # Do not publish a stale reviewed package if the source, config,
+            # exclusions or destination permissions changed during DM review.
+            async def verify():
+                current=load_config()
+                current=current if current and current["year"]==year else None
+                if current!=config or not await self.scope_unchanged(guild,requester,channels,excluded,destination):
+                    raise PermissionError("Wrapped source scope changed")
+                if hall_exclusions!=load_hall_exclusions(guild.id,year):
+                    raise PermissionError("Hall exclusions changed")
+                if config:
+                    for key in ("voice_log","source_channel","screenshot_thread"):
+                        if key in config:
+                            await resolve_channel(guild,requester,config[key])
+                if destination is not None:
+                    ch=fresh_channel(guild,destination)
+                    if not eligible_channel(ch,guild,requester):
+                        raise PermissionError("Destination no longer readable")
+                    perms=ch.permissions_for(guild.me)
+                    if not perms.attach_files or not (perms.send_messages_in_threads if isinstance(ch,discord.Thread) else perms.send_messages):
+                        raise PermissionError("Destination no longer writable")
+
+            await verify()
+            # Discord allows ten attachments per message. Dry-run and public
+            # delivery use the exact same titles, cards, order and links.
+            target=requester if destination is None else destination
+            posts=[(content,main)]
+            if extras:
+                posts.append((f"**Szerver Wrapped {year} | Bónusz**",extras))
+            for title,bundles in posts:
+                await verify()
+                files=[discord.File(BytesIO(data),filename=name,description=alt) for name,data,alt in bundles]
+                try:
+                    await target.send(title,files=files,suppress_embeds=True,allowed_mentions=NO_MENTIONS)
+                    published+=1
+                finally:
+                    for file in files:
+                        file.close()
+            done=("✅ A végleges szerverposzt előnézete elkészült (csak neked)." if destination is None
+                  else "✅ A végleges Wrapped közzétéve a kiválasztott csatornában.")
+            await status.edit(content=done+f" Összesítés mentve {stats.end:%Y.%m.%d. %H:%M}-ig (Budapest).")
+            if extra_status:
+                await extra_status.edit(content="✅ A bónuszkártyák a végleges Wrapped részei.")
         except asyncio.CancelledError:
+            await status.edit(content="A Wrapped megszakadt." if not published else "A Wrapped megszakadt; ellenőrizd a már elküldött kártyákat.")
             raise
         except Exception as exc:
-            log.warning("Privát Wrapped előnézet sikertelen: %s",type(exc).__name__)
+            log.warning("Wrapped véglegesítés sikertelen: %s",type(exc).__name__)
+            msg=("A végleges Wrapped nem készült el; nem küldtem ki a kártyákat."
+                 if not published else "A Wrapped küldése részben sikerült; ellenőrizd a már elküldött kártyákat.")
+            await status.edit(content=msg)
+            if extra_status:
+                await extra_status.edit(content=msg)
         finally:
             self.jobs.pop(guild.id,None)
 

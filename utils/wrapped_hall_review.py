@@ -82,6 +82,14 @@ class HallReviewView(discord.ui.View):
             button=discord.ui.Button(label="Utolsó kizárás visszavonása",style=discord.ButtonStyle.secondary)
             button.callback=self.restore
             self.add_item(button)
+        if review.confirmation:
+            button=discord.ui.Button(label="Hall of Fame jóváhagyása",style=discord.ButtonStyle.success)
+            button.callback=self.confirm
+            self.confirm_button=button
+            self.add_item(button)
+
+    async def confirm(self,interaction):
+        await self.review.confirm(interaction,self)
 
     async def interaction_check(self,interaction):
         if interaction.user.id!=self.review.requester.id or interaction.guild_id is not None:
@@ -97,6 +105,8 @@ class HallReviewView(discord.ui.View):
 
     async def on_timeout(self):
         if self.review.view is self and self.review.message is not None:
+            if self.review.confirmation and not self.review.confirmation.done():
+                self.review.confirmation.set_result(None)
             try:
                 await self.review.message.edit(view=None)
             except discord.HTTPException:
@@ -104,7 +114,8 @@ class HallReviewView(discord.ui.View):
 
 
 class HallReview:
-    def __init__(self,guild,requester,year,scope,channel_names,candidates,channels,cutoff,can_scan_channel,scope_unchanged):
+    def __init__(self,guild,requester,year,scope,channel_names,candidates,channels,cutoff,can_scan_channel,scope_unchanged,
+                 require_confirmation=False,initial_exclusions=None):
         self.guild=guild
         self.requester=requester
         self.year=year
@@ -119,9 +130,12 @@ class HallReview:
         self.undo=set()
         self.message=None
         self.view=None
+        self.confirmation=asyncio.get_running_loop().create_future() if require_confirmation else None
+        self.entries=[]
+        self.expected_exclusions=initial_exclusions
 
     async def send(self,entries):
-        if not entries:
+        if not entries and not self.confirmation:
             return
         await self.refresh(entries,initial=True)
 
@@ -131,11 +145,13 @@ class HallReview:
         view=HallReviewView(self,entries)
         body="**Hall of Fame – privát ellenőrzés**\n"
         body+="Válaszd ki a kihagyandó üzeneteket. A következő helyezettek automatikusan bekerülnek. A kizárás ennél az évnél megmarad, így a januári Wrapped is figyelembe veszi."
+        if self.confirmation:
+            body+="\nHa kész vagy, hagyd jóvá a végleges válogatást."
         if entries:
             body+="\n"+hall_links(self.guild.id,entries)
         else:
             body+="\nNincs további üzenet."
-        if initial:
+        if initial and not self.confirmation:
             self.message=await self.requester.send(body,view=view,allowed_mentions=NO_MENTIONS,suppress_embeds=True)
         else:
             card=await asyncio.to_thread(render_hall_card,self.year,self.scope,self.channel_names,
@@ -147,13 +163,54 @@ class HallReview:
             attachment=discord.File(card.png(),filename="wrapped-hall-of-fame.png",
                                     description="Hall of Fame – frissített kártya")
             try:
-                await self.message.edit(content=body,attachments=[attachment],view=view,
-                                        suppress=True,allowed_mentions=NO_MENTIONS)
+                if initial:
+                    self.message=await self.requester.send(body,file=attachment,view=view,
+                        suppress_embeds=True,allowed_mentions=NO_MENTIONS)
+                else:
+                    await self.message.edit(content=body,attachments=[attachment],view=view,
+                                            suppress=True,allowed_mentions=NO_MENTIONS)
             finally:
                 attachment.close()
         if self.view:
             self.view.stop()
         self.view=view
+        self.entries=entries
+
+    async def confirm(self,interaction,view):
+        await interaction.response.defer()
+        async with self.lock:
+            if view is not self.view or view.is_finished() or not self.confirmation or self.confirmation.done():
+                return
+            try:
+                if not await self.scope_unchanged():
+                    raise PermissionError("Wrapped source scope changed")
+                if self.expected_exclusions!=load_hall_exclusions(self.guild.id,self.year):
+                    raise PermissionError("Hall exclusions changed")
+                await self.message.edit(content="✅ Hall of Fame jóváhagyva.\n"+hall_links(self.guild.id,self.entries),
+                                        view=None,allowed_mentions=NO_MENTIONS)
+                view.stop()
+                if not self.confirmation.done():
+                    self.confirmation.set_result((self.entries,self.expected_exclusions))
+            except (OSError,ValueError,discord.HTTPException):
+                if not self.confirmation.done():
+                    self.confirmation.set_result(None)
+                await interaction.followup.send("Az ellenőrzés megváltozott; indítsd újra a Wrappedet.",ephemeral=True)
+
+    async def wait_confirmation(self):
+        try:
+            result=await asyncio.wait_for(self.confirmation,timeout=1800)
+            if result is None:
+                raise TimeoutError("Hall review not confirmed")
+            return result
+        finally:
+            async with self.lock:
+                if self.view:
+                    self.view.stop()
+                if self.message:
+                    try:
+                        await self.message.edit(view=None)
+                    except discord.HTTPException:
+                        pass
 
     async def change(self,interaction,ids,restore,view):
         await interaction.response.defer()
@@ -170,6 +227,7 @@ class HallReview:
                 entries=await collect_hall_entries(self.candidates,self.guild,self.requester,
                     self.channels,self.can_scan_channel,excluded)
                 await self.refresh(entries)
+                self.expected_exclusions=excluded
             except (OSError,ValueError,EOFError,discord.HTTPException):
                 await interaction.followup.send("A módosítás vagy az előnézet nem sikerült. "
                     "A mentett kizárásokat a /wrapped_hall_exclude paranccsal ellenőrizheted.",ephemeral=True)

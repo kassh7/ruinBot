@@ -251,7 +251,7 @@ class ScreenshotVote(discord.ui.View):
 
 class ScreenshotReview:
     """One owner-only review; finish only after all (up to four) votes arrive."""
-    def __init__(self,guild,requester,config,now,shortlist,resolve_channel):
+    def __init__(self,guild,requester,config,now,shortlist,resolve_channel,return_selection=False):
         self.guild=guild
         self.requester=requester
         self.config=config
@@ -264,6 +264,7 @@ class ScreenshotReview:
         self.ready=False
         self.finished=False
         self.lock=asyncio.Lock()
+        self.selection=asyncio.get_running_loop().create_future() if return_selection else None
 
     async def source(self):
         try:
@@ -326,6 +327,8 @@ class ScreenshotReview:
     async def abort(self,text):
         if self.finished:
             return
+        if self.selection and not self.selection.done():
+            self.selection.set_result(None)
         self.clear()
         for vote in self.votes:
             if vote.message is not None:
@@ -343,6 +346,11 @@ class ScreenshotReview:
             return
         accepted=[v.candidate for v in self.votes if v.decision is True]
         await self.source()
+        if self.selection is not None:
+            if not self.selection.done():
+                self.selection.set_result([(c.image,c.reactions) for c in accepted])
+            self.clear()
+            return
         if accepted:
             name,buf,alt=await asyncio.to_thread(screenshot_bundle,self.config,self.now,accepted)
             file=discord.File(buf,filename=name,description=alt)
@@ -357,6 +365,17 @@ class ScreenshotReview:
             await self.requester.send("Minden kép elutasítva, ezért nem készült kártya. Új válogatáshoz /wrapped_extras.",
                                       allowed_mentions=NO_MENTIONS)
         self.clear()
+
+    async def wait_selection(self):
+        try:
+            result=await asyncio.wait_for(self.selection,timeout=1800)
+            if result is None:
+                raise TimeoutError("Screenshot review declined or expired")
+            return result
+        finally:
+            async with self.lock:
+                if not self.finished:
+                    await self.abort("A képernyőkép-ellenőrzés megszakadt; nem készült végleges Wrapped.")
 
     async def send(self):
         await self.collect()
@@ -376,8 +395,8 @@ class ScreenshotReview:
         return True
 
 
-async def send_screenshot_review(guild,requester,config,now,shortlist,resolve_channel):
-    review=ScreenshotReview(guild,requester,config,now,shortlist,resolve_channel)
+async def send_screenshot_review(guild,requester,config,now,shortlist,resolve_channel,return_selection=False):
+    review=ScreenshotReview(guild,requester,config,now,shortlist,resolve_channel,return_selection)
     try:
         if await review.send():
             return review

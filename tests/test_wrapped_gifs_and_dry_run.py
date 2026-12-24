@@ -115,7 +115,7 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
         interaction.guild=guild
         interaction.guild_id=guild.id
         interaction.channel=channel
-        statuses=[AsyncMock(),AsyncMock()]
+        statuses=[AsyncMock(),AsyncMock(),AsyncMock(),AsyncMock()]
         interaction.user.send=AsyncMock(side_effect=statuses)
         interaction.response.defer=AsyncMock()
         interaction.response.send_message=AsyncMock()
@@ -130,12 +130,13 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
             save.assert_called_once()
             save_extra.assert_called_once()
         channel.send.assert_not_awaited()
-        self.assertEqual(interaction.user.send.await_count,2)
-        self.assertEqual(len(statuses[0].edit.call_args.kwargs["attachments"]),10)
-        self.assertEqual(len(statuses[1].edit.call_args.kwargs["attachments"]),1)
-        self.assertIn("privát előnézet",statuses[0].edit.call_args.kwargs["content"])
+        self.assertEqual(interaction.user.send.await_count,4)
+        posts=interaction.user.send.call_args_list[2:]
+        self.assertEqual([len(call.kwargs["files"]) for call in posts],[10,1])
+        self.assertEqual(posts[0].args[0].splitlines()[0],"**Szerver Wrapped 2026**")
+        self.assertIn("előnézete elkészült",statuses[0].edit.call_args.kwargs["content"])
         self.assertIn("Összesítés mentve",statuses[0].edit.call_args.kwargs["content"])
-        self.assertIn("összesítése mentve",statuses[1].edit.call_args.kwargs["content"])
+        self.assertIn("végleges Wrapped részei",statuses[1].edit.call_args.kwargs["content"])
         self.assertFalse(cog.jobs)
         self.assertTrue(cog.wrapped_dry_run.guild_only)
         self.assertEqual(cog.wrapped_dry_run.default_permissions.value,0)
@@ -147,7 +148,7 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
         voice.guild=guild
         guild.text_channels=[chat,voice]
         requester=MagicMock()
-        requester.send=AsyncMock(side_effect=[AsyncMock(),AsyncMock()])
+        requester.send=AsyncMock(return_value=AsyncMock())
         cfg={"year":2026,"voice_log":11,"afk_channels":[],"excluded_channels":[]}
         first,second=ts(2026,12,24),ts(2026,12,25)
         chat.history.side_effect=lambda **kw:iter_async([message(1,2,date=ts(2026,12,23))])
@@ -180,7 +181,7 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
             await cog.run_dry_run(guild,requester,status,2026,second,cfg,set(),False)
             self.assertEqual(chat.history.call_args.kwargs["after"],first-timedelta(milliseconds=1))
             self.assertEqual(voice.history.call_args.kwargs["after"],first-timedelta(milliseconds=1))
-            self.assertIn("**2** üzenet",status.edit.call_args.kwargs["attachments"][0].description)
+            self.assertIn("**2** üzenet",requester.send.call_args_list[-2].kwargs["files"][0].description)
             self.assertEqual(load_checkpoint(guild.id,2026,second,{10},{11})[2],second)
             self.assertEqual(load_extra_checkpoint(guild.id,cfg,second,set())[0].channels,{444:2})
             self.assertEqual(load_extra_checkpoint(guild.id,cfg,second,set())[-1],second)
