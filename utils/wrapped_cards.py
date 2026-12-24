@@ -8,6 +8,7 @@ import unicodedata
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageChops
 from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, ranked
 from utils.wordcloud import BUDAPEST, FONT_PATH
+from utils.wrapped_emoji import emoji_rankings, sticker_rankings
 
 SIZE = (1080, 1350)
 INK = "#F6F7FF"
@@ -109,10 +110,10 @@ def num(n):
     return f"{n:,}".replace(",", " ")
 
 
-def clean(value):
+def clean(value, limit=100):
     # Prevent control/bidi injection and collapse line breaks from Discord labels.
     return " ".join("".join(c for c in unicodedata.normalize("NFKC", str(value))
-                            if unicodedata.category(c) not in {"Cc", "Cf"}).split())[:100]
+                            if unicodedata.category(c) not in {"Cc", "Cf"}).split())[:limit]
 
 
 def emoji_label(value):
@@ -160,6 +161,31 @@ class Card:
             value+="…"
         self.d.text((x,y),value,font=f,fill=color)
 
+    def excerpt(self,x,y,value,width=920,lines=2,size=25):
+        """Wrap at measured width and stop with an ellipsis, not a tiny font."""
+        value=clean(value,350)
+        f=font(size)
+        rest=value
+        for line in range(lines):
+            if not rest:
+                break
+            if self.d.textlength(rest,font=f)<=width:
+                part,rest=rest,""
+            elif line==lines-1:
+                part=rest
+                while part and self.d.textlength(part+"…",font=f)>width:
+                    part=part[:-1]
+                part,rest=part.rstrip()+"…",""
+            else:
+                end=1
+                while end<len(rest) and self.d.textlength(rest[:end+1],font=f)<=width:
+                    end+=1
+                split=rest.rfind(" ",0,end+1)
+                if split>0:
+                    end=split
+                part,rest=rest[:end],rest[end:].lstrip()
+            self.d.text((x,y+line*(size+5)),part,font=f,fill=INK)
+
     def box(self,x,y,w,h,fill=PANEL):
         self.d.rounded_rectangle((x,y,x+w,y+h),24,fill=fill)
 
@@ -194,7 +220,7 @@ class Card:
         return result
 
 
-def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None):
+def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None, hall_previews=None, asset_frames=None):
     """IDs resolved on the event loop; rendering itself is CPU-only."""
     year=stats.year
     scope=f"{channel_count} csatorna/szál • budapesti idő szerint"
@@ -268,8 +294,18 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
 
     c=new("Hall of Fame")
     c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
-    c.rows([(f"H{i}  ·  {channel(cid)}",f"{num(n)} reakció",n)
-            for i,(n,_,cid) in enumerate(stats.reaction_hall(),1)],360,154)
+    hits=stats.reaction_hall()
+    if not hits:
+        c.text(60,360,"Nincs adat.",38,True,MUTED)
+    for i,(n,mid,cid) in enumerate(hits,1):
+        y=360+(i-1)*154
+        c.box(56,y,968,142)
+        c.text(78,y+7,f"H{i}  ·  {channel(cid)}",31,True,INK,588)
+        c.text(680,y+7,f"{num(n)} reakció",31,True,c.accent,320)
+        c.d.rounded_rectangle((80,y+49,1000,y+57),4,fill="#28435B")
+        c.d.rounded_rectangle((80,y+49,80+max(2,round(920*n/hits[0][0])),y+57),4,fill=c.accent)
+        preview=(hall_previews or {}).get(mid,"[Nincs előnézet]")
+        c.excerpt(78,y+65,preview)
     c.text(56,1155,"H1–H5: az üzenetek linkjeit a képek alatt találod.",26,False,MUTED)
     c.text(56,1190,"A reakciók száma az eredeti beolvasás idején." if checkpoint_cutoff else "A reakciók száma a lekéréskor.",25,False,MUTED)
 
@@ -287,17 +323,25 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     else:c.text(56,330,"Nincs adat.",40,True,MUTED)
 
     c=new("Az év mémjei")
-    groups=[("LEGGYAKORIBB EMOJIK",stats.emojis,emoji_label),("REAKCIÓK",stats.reaction_emojis,emoji_label),
-            ("MATRICÁK",stats.stickers,str)]
-    for i,(title,counts,label) in enumerate(groups):
+    groups=[("LEGGYAKORIBB EMOJIK","emoji",emoji_rankings(stats.emojis),emoji_label),
+            ("REAKCIÓK","reaction",emoji_rankings(stats.reaction_emojis),emoji_label),
+            ("MATRICÁK","sticker",sticker_rankings(stats),str)]
+    asset_frames = asset_frames or {}
+    for i,(title,group,entries,label) in enumerate(groups):
         y=310+i*168
         c.section(y,title)
-        entries=ranked(counts,3)
         if not entries:c.text(58,y+45,"Nincs adat.",30,False,MUTED)
-        for j,(key,n) in enumerate(entries):
-            c.box(56+j*328,y+37,312,121)
-            c.text(70+j*328,y+45,label(key),25,True,INK,286)
-            c.text(70+j*328,y+78,"×"+num(n),43,True,c.accent,286)
+        for j,(key,n,_) in enumerate(entries):
+            x=56+j*328
+            c.box(x,y+37,312,121)
+            frame=asset_frames.get((group,key))
+            if frame is not None:
+                frame=ImageOps.contain(frame.convert("RGBA"),(94,94),Image.Resampling.LANCZOS)
+                c.image.paste(frame,(x+13+(94-frame.width)//2,y+50+(94-frame.height)//2),frame)
+                c.text(x+118,y+76,"×"+num(n),43,True,c.accent,182)
+            else:
+                c.text(x+14,y+45,label(key),25,True,INK,286)
+                c.text(x+14,y+78,"×"+num(n),43,True,c.accent,286)
     c.section(830,"LEGTÖBBSZÖR MEGOSZTOTT GIF-EK")
     gifs=[(key,n) for key,n in ranked(stats.gifs,3) if n>1]
     gif_frames=gif_frames or {}
@@ -363,10 +407,10 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
 
     c=new("A szerver szószátyárai")
     c.section(310,"AKIK A LEGTÖBBET ÍRTAK")
-    c.rows([(author(uid),f"{num(n)} üzenet",n) for uid,n in ranked(stats.authors,3)],350,112,3)
-    avg=ranked({uid:stats.author_words[uid]/count for uid,count in stats.authors.items() if count>=10},1)
-    reaction=ranked({uid:n for uid,n in stats.reactions_received.items() if n},1)
-    replies=ranked(stats.replies_received(),1)
+    c.rows([(author(uid),f"{num(n)} üzenet",n) for uid,n in ranked({uid:n for uid,n in stats.authors.items() if uid in authors},3)],350,112,3)
+    avg=ranked({uid:stats.author_words[uid]/count for uid,count in stats.authors.items() if count>=10 and uid in authors},1)
+    reaction=ranked({uid:n for uid,n in stats.reactions_received.items() if n and uid in authors},1)
+    replies=ranked({uid:n for uid,n in stats.replies_received().items() if uid in authors},1)
     for i,(label,rows,fmt) in enumerate([
         ("Leghosszabb üzenetek átlagosan (legalább 10 üzenet)",avg,lambda v:f"{v:.1f} szó".replace(".",",")),
         ("Aki a legtöbb reakciót kapta",reaction,lambda v:num(v)),

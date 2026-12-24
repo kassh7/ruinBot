@@ -35,6 +35,12 @@ def load_config(path=None):
             data[key] = snowflake(data[key])
     for key in ("afk_channels", "excluded_channels"):
         data[key] = [snowflake(v) for v in data.get(key, [])]
+    aliases=data.get("voice_channel_names",{})
+    if not isinstance(aliases,dict):
+        raise ValueError("Invalid voice channel names")
+    if any(not isinstance(v,str) or not v.strip() or len(v)>100 for v in aliases.values()):
+        raise ValueError("Invalid voice channel name")
+    data["voice_channel_names"]={str(snowflake(k)):v.strip() for k,v in aliases.items()}
     year = data.get("year")
     if type(year) is not int or not 2016 <= year <= 9998:
         raise ValueError("Invalid year")
@@ -142,8 +148,9 @@ class VoiceStats:
         self.days[day]+=1
         return True
 
-    def top_members(self):
-        return sorted(((uid,len(days)) for uid,days in self.member_days.items()),
+    def top_members(self, members=None):
+        return sorted(((uid,len(days)) for uid,days in self.member_days.items()
+                       if members is None or uid in members),
                       key=lambda pair:(-pair[1],pair[0]))[:10]
 
 

@@ -5,6 +5,7 @@
   "screenshot_thread": "333333333333333333",
   "afk_channels": ["444444444444444444"],
   "excluded_channels": [],
+  "voice_channel_names": {"555555555555555555": "Régi hangcsatorna"},
   "games": {
     "1": ["Game A"],
     "2": ["Game B", "Game C"]
