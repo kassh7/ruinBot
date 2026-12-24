@@ -772,7 +772,7 @@ class Wrapped(commands.Cog):
 
             await verify()
             # Each Hall media page may expand the base set, but the complete
-            # package still fits at most 20 cards (14 base + 6 bonus).
+            # package still fits at most 17 cards (11 base + 6 bonus).
             # Discord allows ten attachments per message. Dry-run and public
             # delivery use the exact same titles, cards, order and links.
             target=requester if destination is None else destination

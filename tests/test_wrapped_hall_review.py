@@ -5,12 +5,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-from PIL import Image
+from PIL import Image, ImageChops
 
 from cogs.wrapped import Wrapped, can_scan_channel, build_embed
 from utils.wrapped import WrappedStats, Sample, MAX_HALL_CANDIDATES
-from utils.wrapped_cards import render_hall_card, render_hall_pages, hall_page_groups, render_cards, Card
-from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls
+from utils.wrapped_cards import render_hall_card, render_hall_pages, hall_page_groups, render_cards, Card, centered_excerpt
+from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls, top_reaction_tokens, hall_reaction_icons
 from utils.wrapped_gifs import first_still
 from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
 from test_wrapped import mock_channel, mock_guild, message, ts, perms
@@ -56,7 +56,7 @@ class HallStoreTests(unittest.TestCase):
                  HallEntry(60,4,10,"[Kép vagy csatolmány]",image,"Dave"),
                  HallEntry(50,5,10,"[Kép vagy csatolmány]",image,"Eve")]
         groups=hall_page_groups(entries)
-        self.assertEqual([[r for r,_ in g] for g in groups],[[1,2,3],[4],[5]])
+        self.assertEqual([[r for r,_ in g] for g in groups],[[1],[2,3,4,5]])
         names=[]
         original=Card.text
         def capture(card,x,y,value,*args,**kwargs):
@@ -64,16 +64,46 @@ class HallStoreTests(unittest.TestCase):
             return original(card,x,y,value,*args,**kwargs)
         with patch.object(Card,"text",capture):
             pages=render_hall_pages(2026,"sample",{10:"general"},entries)
-        self.assertEqual(len(pages),3)
+        self.assertEqual(len(pages),2)
         self.assertTrue(all(name in names for name in ("Alice","Bob","Carol","Dave","Eve")))
-        self.assertTrue(all(pages[1].image.getpixel((540,y))==(255,0,0) for y in (460,750,1160)))
+        self.assertTrue(all(pages[0].image.getpixel((540,y))==(255,0,0) for y in (460,750,1160)))
+        self.assertEqual(pages[1].image.getpixel((294,1030)),(255,0,0))
+        self.assertEqual(pages[1].image.getpixel((786,1030)),(255,0,0))
         self.assertEqual(pages[1].image.size,(1080,1350))
-        self.assertIn("04/12",names)
+        self.assertIn("04/11",names)
         stats=WrappedStats(2026,ts(2027))
         cards=render_cards(stats,42,1,{10:"general"},{},hall_entries=entries,expanded_hall=True)
-        self.assertEqual(len(cards),12)
-        # 5 image-only Hall winners cannot expand the base beyond 14 cards.
-        self.assertEqual(len(hall_page_groups([HallEntry(10,i,10,"[Kép]",image) for i in range(5)])),5)
+        self.assertEqual(len(cards),11)
+        # Even 5 image-only winners use only two Hall pages.
+        self.assertEqual(len(hall_page_groups([HallEntry(10,i,10,"[Kép]",image) for i in range(5)])),2)
+
+    def test_text_post_is_centered_in_both_axes_and_long_text_stays_inside(self):
+        for text in ("starfield?", "longer text that should wrap to multiple lines "*9):
+            c=Card(4,"Hall of Fame",2026,"",total=11)
+            c.box(56,350,476,426)
+            original=c.image.copy()
+            centered_excerpt(c,74,434,440,324,text,size=36)
+            bbox=ImageChops.difference(original,c.image).getbbox()
+            self.assertIsNotNone(bbox)
+            x1,y1,x2,y2=bbox
+            self.assertTrue(74<=x1<x2<=514)
+            self.assertTrue(434<=y1<y2<=758)
+            self.assertAlmostEqual((x1+x2)/2,294,delta=4)
+            self.assertAlmostEqual((y1+y2)/2,596,delta=5)
+
+    def test_hall_emoji_row_uses_actual_frames_below_total(self):
+        colors=["red","lime","blue","yellow","magenta"]
+        icons=tuple((str(i),Image.new("RGBA",(64,64),color)) for i,color in enumerate(colors))
+        entry=HallEntry(90,1,10,"actual message",None,"Alice",icons)
+        other=HallEntry(80,2,10,"second",None,"Bob",icons)
+        pages=render_hall_pages(2026,"sample",{10:"general"},[entry,other])
+        # Each 21px icon starts below the 2nd-place reaction count, not over
+        # the name or centered message. All five are actual RGBA frames.
+        icon_x=56+476-152-25
+        for i,color in enumerate(colors):
+            self.assertEqual(pages[1].image.getpixel((icon_x+i*26+10,407)),
+                             Image.new("RGB",(1,1),color).getpixel((0,0)))
+        self.assertEqual(pages[0].image.getpixel((56+968-250-25+12,409)),(255,0,0))
 
     def test_higher_resolution_hall_decode_preserves_more_detail_than_gif_thumbnail(self):
         data=BytesIO()
@@ -93,6 +123,30 @@ class HallStoreTests(unittest.TestCase):
 
 
 class HallReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_top_five_reactions_preserve_same_named_custom_ids(self):
+        msg=message(7,1)
+        msg.reactions=[MagicMock(emoji=token,count=count) for token,count in (
+            ("😂",10),("<:kekw:123>",8),("<:kekw~2:124>",7),("😭",6),
+            ("❤️",5),("🔥",4),("👍",3))]
+        self.assertEqual(top_reaction_tokens(msg),("😂","<:kekw:123>","<:kekw~2:124>","😭","❤️"))
+        img=Image.new("RGBA",(32,32),"red")
+        cache={}
+        session=MagicMock()
+        with patch("utils.wrapped_hall.download_asset",new=AsyncMock(return_value=img)) as download,patch(
+                "utils.wrapped_hall.unicode_still",return_value=img) as unicode:
+            icons=await hall_reaction_icons(msg,session,cache)
+            self.assertEqual([token for token,_ in icons],list(top_reaction_tokens(msg)))
+            self.assertEqual(download.await_count,2)
+            self.assertEqual({call.args[1] for call in download.await_args_list},
+                             {"https://cdn.discordapp.com/emojis/123.png?size=128",
+                              "https://cdn.discordapp.com/emojis/124.png?size=128"})
+            self.assertEqual(unicode.call_count,3)
+            # If a second winner has the same reaction, reuse the exact same
+            # asset; don't refetch or group by display name.
+            await hall_reaction_icons(msg,session,cache)
+            self.assertEqual(download.await_count,2)
+            self.assertEqual(unicode.call_count,3)
+
     async def test_skip_excluded_deleted_and_promote_next(self):
         guild=mock_guild()
         ch=mock_channel(10);ch.name="test"
@@ -140,7 +194,7 @@ class HallReviewTests(unittest.IsolatedAsyncioTestCase):
             result=review.message.edit.await_args.kwargs
             self.assertIn("/10/7",result["content"])
             self.assertNotIn("/10/1)",result["content"])
-            self.assertEqual(len(result["attachments"]),1)
+            self.assertEqual(len(result["attachments"]),2)
             await review.change(interaction,{3},False,old_view)
             self.assertEqual(load_hall_exclusions(42,2026),{1,2})
             await review.change(interaction,{1,2},True,review.view)
