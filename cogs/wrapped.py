@@ -1,0 +1,355 @@
+"""Éves, szerver-szintű összefoglaló a nyilvános Discord előzményekből."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import logging
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, Sample, WrappedStats, ranked
+from utils.wordcloud import BUDAPEST
+
+log = logging.getLogger(__name__)
+CONCURRENCY = 4
+PROGRESS_INTERVAL = 10
+NO_MENTIONS = discord.AllowedMentions.none()
+
+
+def public_channel(channel, guild, requester):
+    """Only universally readable public channels, no private threads or role/member denies."""
+    if isinstance(channel, discord.Thread):
+        if channel.is_private():
+            return False
+        parent = guild.get_channel(channel.parent_id)
+        if parent is None or not public_channel(parent, guild, requester):
+            return False
+    else:
+        everyone = channel.permissions_for(guild.default_role)
+        if not (everyone.view_channel and everyone.read_message_history):
+            return False
+        if any(o.view_channel is False or o.read_message_history is False
+               for o in channel.overwrites.values()):
+            return False
+    for member in (guild.me, requester):
+        if member is None:
+            return False
+        permissions = channel.permissions_for(member)
+        if not (permissions.view_channel and permissions.read_message_history):
+            return False
+    return True
+
+
+async def discover_channels(guild, requester):
+    """Discover only public text/voice chats and public forum/thread posts."""
+    seen = {}
+
+    def add(channel):
+        if hasattr(channel, "history") and public_channel(channel, guild, requester):
+            seen[channel.id] = channel
+
+    parents = [*guild.text_channels, *guild.voice_channels, *guild.forums]
+    for channel in parents:
+        add(channel)
+    for thread in await guild.active_threads():
+        add(thread)
+    for channel in parents:
+        if not hasattr(channel, "archived_threads") or not public_channel(channel, guild, requester):
+            continue
+        # The default enumerates public archived threads; forums have no private argument.
+        async for thread in channel.archived_threads(limit=None):
+            add(thread)
+    return list(seen.values())
+
+
+def sample_from_message(message, channel):
+    reference = message.reference
+    # Ignore cross-channel/ cross-guild references; only the scanned target ID counts.
+    reply = (reference.message_id if reference and reference.channel_id == channel.id
+             and message.type == discord.MessageType.reply else None)
+    return Sample(
+        id=message.id, author=message.author.id, channel=channel.id,
+        parent=channel.parent_id if isinstance(channel, discord.Thread) else None,
+        created=message.created_at, text=message.content or "", bot=(message.author.bot or message.webhook_id is not None or
+                          message.type not in (discord.MessageType.default, discord.MessageType.reply)),
+        reactions=tuple((str(r.emoji), r.count) for r in message.reactions),
+        attachments=tuple((a.filename, a.content_type) for a in message.attachments),
+        stickers=tuple(s.name for s in message.stickers),
+        reply_to=reply,
+    )
+
+
+def jump(guild_id, channel_id, message_id):
+    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+
+
+def _safe(value):
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)))[:80]
+
+
+def _lines(rows):
+    return "\n".join(rows) if rows else "Nincs adat."
+
+
+def _num(value):
+    return f"{value:,}".replace(",", " ")
+
+
+def build_embed(stats, guild_id, channel_count):
+    """Ten sections in a single Discord embed, plus optional PNG attachments."""
+    year = stats.year
+    def user(uid):
+        return f"<@{uid}>"
+
+    def change(current, previous):
+        return f"{(current-previous)/previous:+.1%}" if previous else "n/a"
+
+    incomplete_year = stats.end < datetime(year + 1, 1, 1, tzinfo=BUDAPEST)
+    comparison_end = f" • {stats.end:%m.%d. %H:%M}-ig" if incomplete_year else ""
+    embed = discord.Embed(
+        title=f"🎉 Szerver Wrapped {year}",
+        description=(f"Nyilvános, mindenki számára olvasható csatornák és szálak • "
+                     f"{channel_count} előzmény • Budapest-i idő{comparison_end}\n"
+                     "Botüzenetek nélkül; a jelenleg elérhető előzmény alapján."),
+        colour=0xE848D6,
+    )
+    def field(name, value):
+        embed.add_field(name=name, value=value[:1024] or "Nincs adat.", inline=False)
+
+    field("1 • Az év számokban",
+          f"**{_num(stats.messages)}** üzenet • **{_num(stats.total_words)}** szó\n"
+          f"**{_num(len(stats.authors))}** aktív tag • **{_num(stats.images)}** képcsatolmány • "
+          f"**{_num(stats.links)}** link")
+
+    words = ", ".join(f"{_safe(word)} ({_num(n)})" for word, n in ranked(stats.words))
+    trends = ", ".join(f"{_safe(word)} (+{increase:.0f}/10k)" for word, increase, _ in stats.trends())
+    field("2 • Szerver szókincse",
+          f"Leggyakoribb: {words or 'nincs adat'}\n"
+          f"Feltörekvő szavak {year-1}-hez képest: {trends or 'nincs elég adat'}")
+
+    field("3 • Hall of Fame",
+          _lines([f"{i}. [Üzenet]({jump(guild_id, channel, msg)}) • {_num(n)} reakció"
+                  for i, (n, msg, channel) in enumerate(stats.reaction_hall(), 1)]))
+
+    busy = stats.busiest_day()
+    field("4 • A legkaotikusabb nap",
+          "Nincs adat." if busy is None else
+          f"**{busy[0]:%Y.%m.%d.}** • {_num(busy[1])} üzenet\n"
+          f"Legpörgősebb: <#{busy[2]}> • [Az aznapi beszélgetés eleje]({jump(guild_id,busy[4],busy[3])})")
+
+    def tokens(counter, limit=3):
+        return " • ".join(f"{token if CUSTOM_EMOJI.fullmatch(token) else _safe(token)} ×{_num(n)}"
+                          for token, n in ranked(counter, limit)) or "–"
+    gif_rows = [f"[GIF]({jump(guild_id, stats.gif_example[key][1], stats.gif_example[key][0])}) ×{n}"
+                for key, n in ranked(stats.gifs, 3) if n > 1]
+    field("5 • Az év mémjei",
+          f"Írt emojik: {tokens(stats.emojis)}\nReakciók: {tokens(stats.reaction_emojis)}\n"
+          f"Matricák: {tokens(stats.stickers)}\nIsmételt GIF-linkek: {' • '.join(gif_rows) or '–'}")
+
+    field("6 • Csatornarangsor",
+          _lines([f"<#{cid}> • {_num(n)} üzenet ({n/stats.messages:.1%}), "
+                  f"{len(stats.channel_members[cid])} tag"
+                  for cid, n in ranked(stats.channels)]) + "\nLegtöbb különböző tag: " +
+          (", ".join(f"<#{cid}> ({_num(n)})" for cid,n in ranked(
+              {cid: len(members) for cid,members in stats.channel_members.items()},3)) or "–"))
+
+    peak = ranked(stats.hours, 1)
+    field("7 • A szerver sosem alszik",
+          f"Legforgalmasabb: {DAYS[peak[0][0][0]]} {peak[0][0][1]:02}:00–{peak[0][0][1]:02}:59 "
+          f"({_num(peak[0][1])} üzenet az évben)\nHőtérkép a csatolmányban."
+          if peak else "Nincs adat.")
+
+    # Keywords are an explicitly lexical proxy, not inferred semantic topics.
+    month_terms = [f"{MONTHS[m-1]}: " + ", ".join(_safe(w) for w, _ in ranked(stats.month_words[m], 2))
+                   for m in range(1,13) if stats.month_words.get(m)]
+    phrases = ", ".join(f"{_safe(p)} ({n})" for p,n in ranked(stats.phrases,3) if n >= 3)
+    # Keep within the embed field limit without cutting off an individual month.
+    phrase_line = "Visszatérő kifejezések: " + (phrases or "–")
+    if stats.phrases_truncated:
+        phrase_line += " (korlátozott, memóriahatár)"
+    field("8 • Havi megszállottságok (kulcsszavak)",
+          phrase_line + "\n" + _lines([line[:62] for line in month_terms]))
+
+    posters = _lines([f"{user(uid)} • {_num(n)} üzenet" for uid,n in ranked(stats.authors,3)])
+    average = {uid: stats.author_words[uid]/count for uid,count in stats.authors.items() if count >= 10}
+    avg = ranked(average, 1)
+    reacted = ranked({uid: n for uid,n in stats.reactions_received.items() if n}, 1)
+    replies = ranked(stats.replies_received(), 1)
+    field("9 • A yap-ranglista",
+          f"Legtöbb üzenet:\n{posters}\n"
+          f"Leghosszabb átlag (min. 10 üzenet): {user(avg[0][0])+' • '+format(avg[0][1],'.1f')+' szó' if avg else '–'}\n"
+          f"Legtöbb reakciót kapta: {user(reacted[0][0])+' • '+_num(reacted[0][1]) if reacted else '–'}\n"
+          f"Legtöbb közvetlen választ kapta: {user(replies[0][0])+' • '+_num(replies[0][1]) if replies else '–'}")
+
+    rows = [f"{MONTHS[m-1]}: {_num(stats.month_messages[m])} üzenet / {len(stats.month_members[m])} tag"
+            f" (tavaly {_num(stats.previous_month_messages[m])})"
+            for m in range(1,13) if datetime(year,m,1,tzinfo=BUDAPEST) < stats.end]
+    peak_month = ranked(stats.month_messages, 1)
+    field("10 • Az év alakulása",
+          f"{year-1} teljes év: {_num(stats.previous_messages)} üzenet, {len(stats.previous_authors)} aktív tag\n"
+          f"Változás{' (eddigi év / tavaly egész év)' if incomplete_year else ''}: "
+          f"{change(stats.messages,stats.previous_messages)} üzenet, "
+          f"{change(len(stats.authors),len(stats.previous_authors))} aktív tag\n"
+          f"Csúcshónap: {MONTHS[peak_month[0][0]-1] if peak_month else '–'}\n" + "\n".join(rows))
+    embed.set_footer(text="A reakciók a lekéréskor látható darabszámok. A törölt üzenetek kimaradnak. "
+                          "A téma- és emoji-statisztika közelítő.")
+    return embed
+
+
+class Wrapped(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.jobs = {}
+
+    async def cog_unload(self):
+        running = [task for task in self.jobs.values() if task is not None]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    async def scan(self, guild, requester, stats, progress):
+        channels = await discover_channels(guild, requester)
+        progress["total"] = len(channels)
+        semaphore = asyncio.Semaphore(CONCURRENCY)
+
+        async def worker(channel):
+            async with semaphore:
+                # Read only requested + previous year. A one-ms margin captures the lower
+                # boundary, then the aggregator enforces exact half-open local dates.
+                async for message in channel.history(
+                    limit=None, after=stats.previous_start - timedelta(milliseconds=1),
+                    before=stats.end, oldest_first=False,
+                ):
+                    stats.add(sample_from_message(message, channel))
+                    progress["messages"] += 1
+                    if progress["messages"] % 100 == 0:
+                        await asyncio.sleep(0)
+                progress["done"] += 1
+
+        # TaskGroup cancels sibling scans if one fails; never publish partial as complete.
+        async with asyncio.TaskGroup() as group:
+            for channel in channels:
+                group.create_task(worker(channel))
+        return channels
+
+    async def progress_loop(self, message, progress):
+        while True:
+            await asyncio.sleep(PROGRESS_INTERVAL)
+            text = (f"📊 Wrapped készül… {progress['done']}/{progress['total']} előzmény • "
+                    f"{_num(progress['messages'])} beolvasott üzenet"
+                    if progress["total"] is not None else "📊 Csatornák és szálak felderítése…")
+            try:
+                await message.edit(content=text, allowed_mentions=NO_MENTIONS)
+            except discord.HTTPException:
+                log.info("Wrapped folyamatjelző nem frissíthető")
+
+    async def run(self, guild, requester, destination, status, year, now):
+        progress = {"total": None, "done": 0, "messages": 0}
+        progress_task = asyncio.create_task(self.progress_loop(status, progress))
+        try:
+            stats = WrappedStats(year, now)
+            channels = await self.scan(guild, requester, stats, progress)
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
+            if not channels or not stats.messages:
+                await status.edit(content="Nincs üzenet a megadott évben az olvasható nyilvános csatornákon.")
+                return
+            await status.edit(content="📊 Beolvasva, rajzolom az összefoglalót…")
+            cloud, heatmap = await asyncio.gather(
+                asyncio.to_thread(stats.wordcloud, guild.id),
+                asyncio.to_thread(stats.heatmap),
+            )
+            # Recheck current permissions immediately before publishing; do not use
+            # previously cached data if a channel has since become restricted.
+            def fresh(channel):
+                if isinstance(channel, discord.Thread):
+                    return guild.get_thread(channel.id) or channel
+                return guild.get_channel(channel.id)
+            if (not fresh(destination) or not public_channel(fresh(destination),guild,requester)
+                    or any(fresh(c) is None or not public_channel(fresh(c),guild,requester) for c in channels)):
+                await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
+                return
+            embed = build_embed(stats, guild.id, len(channels))
+            attachments = [discord.File(heatmap, filename="wrapped-heatmap.png")]
+            if cloud:
+                attachments.append(discord.File(cloud, filename="wrapped-wordcloud.png"))
+                embed.set_image(url="attachment://wrapped-wordcloud.png")
+            await status.edit(content=None, embed=embed, attachments=attachments, allowed_mentions=NO_MENTIONS)
+        except asyncio.CancelledError:
+            try:
+                await status.edit(content="A Wrapped beolvasása megszakadt. Nem készült részleges eredmény.")
+            except discord.HTTPException:
+                pass
+            raise
+        except Exception:
+            log.exception("Wrapped nem készült el")
+            try:
+                await status.edit(content="A Wrapped beolvasása vagy rajzolása nem sikerült. "
+                                          "Nem teszek közzé hiányos eredményt. Próbáld újra később.")
+            except discord.HTTPException:
+                pass
+        finally:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
+            self.jobs.pop(guild.id, None)
+
+    @app_commands.command(name="wrapped", description="Szerver Wrapped: éves statisztika a nyilvános csatornákból.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(ev="Év (üresen az aktuális év).")
+    async def wrapped(self, interaction: discord.Interaction, ev: int | None = None):
+        guild, requester, destination = interaction.guild, interaction.user, interaction.channel
+        if not requester.guild_permissions.manage_guild:
+            await interaction.response.send_message("Ehhez Szerver kezelése jog kell.", ephemeral=True)
+            return
+        now = datetime.now(timezone.utc)
+        year = ev if ev is not None else now.astimezone(BUDAPEST).year
+        if not 2016 <= year <= now.astimezone(BUDAPEST).year:
+            await interaction.response.send_message("2016 és az aktuális év között válassz évet.", ephemeral=True)
+            return
+        if not isinstance(destination, (discord.TextChannel, discord.Thread)) or not public_channel(destination,guild,requester):
+            await interaction.response.send_message("A Wrappedet mindenki számára olvasható csatornában indítsd.", ephemeral=True)
+            return
+        perms = destination.permissions_for(guild.me)
+        can_send = perms.send_messages_in_threads if isinstance(destination, discord.Thread) else perms.send_messages
+        if not (can_send and perms.embed_links and perms.attach_files):
+            await interaction.response.send_message("Üzenetküldés, embed és csatolmány jog kell a botnak itt.", ephemeral=True)
+            return
+        if guild.id in self.jobs:
+            await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.", ephemeral=True)
+            return
+        self.jobs[guild.id] = None  # reserve before first await
+        try:
+            await interaction.response.defer(ephemeral=True)
+            # Ordinary bot message (not interaction webhook): edits work after 15 min.
+            status = await destination.send(f"📊 {year} Wrapped készül… csatornák felderítése.",
+                                            allowed_mentions=NO_MENTIONS)
+            self.jobs[guild.id] = asyncio.create_task(self.run(guild,requester,destination,status,year,now))
+        except Exception:
+            self.jobs.pop(guild.id, None)
+            log.exception("Wrapped indítása sikertelen")
+            await interaction.edit_original_response(content="Nem sikerült elindítani a Wrappedet.")
+            return
+        await interaction.edit_original_response(content=f"Elindult a Wrapped: {status.jump_url}")
+
+    @app_commands.command(name="wrapped_cancel", description="Folyamatban lévő éves összefoglaló leállítása.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def wrapped_cancel(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.manage_guild:
+            await interaction.response.send_message("Ehhez Szerver kezelése jog kell.", ephemeral=True)
+            return
+        task = self.jobs.get(interaction.guild_id)
+        if task is None:
+            await interaction.response.send_message("Nincs leállítható Wrapped.", ephemeral=True)
+            return
+        task.cancel()
+        await interaction.response.send_message("A Wrapped leállítása folyamatban.", ephemeral=True)
+        await asyncio.gather(task, return_exceptions=True)
+        if self.jobs.get(interaction.guild_id) is task:
+            self.jobs.pop(interaction.guild_id, None)
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(Wrapped(bot))
