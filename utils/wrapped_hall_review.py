@@ -9,7 +9,7 @@ import discord
 
 from utils.wrapped_checkpoint import atomic_json
 from utils.wrapped_hall import collect_hall_entries
-from utils.wrapped_cards import render_hall_card
+from utils.wrapped_cards import render_hall_pages
 
 ROOT=Path("usr/wrapped_hall_exclusions")
 MAX_EXCLUSIONS=100
@@ -154,23 +154,23 @@ class HallReview:
         if initial and not self.confirmation:
             self.message=await self.requester.send(body,view=view,allowed_mentions=NO_MENTIONS,suppress_embeds=True)
         else:
-            card=await asyncio.to_thread(render_hall_card,self.year,self.scope,self.channel_names,
-                [entry.hit for entry in entries],{entry.message_id:entry.excerpt for entry in entries},
-                {entry.message_id:entry.frame for entry in entries},self.cutoff)
+            pages=await asyncio.to_thread(render_hall_pages,self.year,self.scope,self.channel_names,entries)
             # Verify again after rendering and before the DM leaves this process.
             if not await self.scope_unchanged():
                 raise PermissionError("Wrapped source scope changed")
-            attachment=discord.File(card.png(),filename="wrapped-hall-of-fame.png",
-                                    description="Hall of Fame – frissített kártya")
+            attachments=[discord.File(card.png(),filename=f"wrapped-hall-{i+1:02}.png",
+                                      description="Hall of Fame – jóváhagyandó kártya")
+                         for i,card in enumerate(pages)]
             try:
                 if initial:
-                    self.message=await self.requester.send(body,file=attachment,view=view,
+                    self.message=await self.requester.send(body,files=attachments,view=view,
                         suppress_embeds=True,allowed_mentions=NO_MENTIONS)
                 else:
-                    await self.message.edit(content=body,attachments=[attachment],view=view,
+                    await self.message.edit(content=body,attachments=attachments,view=view,
                                             suppress=True,allowed_mentions=NO_MENTIONS)
             finally:
-                attachment.close()
+                for attachment in attachments:
+                    attachment.close()
         if self.view:
             self.view.stop()
         self.view=view

@@ -47,6 +47,7 @@ class HallEntry:
     channel_id: int
     excerpt: str
     frame: Image.Image | None = None
+    author_name: str = "Ismeretlen szerző"
 
     @property
     def hit(self):
@@ -72,15 +73,15 @@ def hall_image_urls(message, channel_id):
         if isinstance(mime,str) and isinstance(filename,str) and (
             mime.startswith("image/") or filename.lower().endswith((".png",".jpg",".jpeg",".webp",".gif"))
         ):
-            for url in (attachment.proxy_url,attachment.url):
+            for url in (attachment.url,attachment.proxy_url):
                 if attachment_url(url,channel_id,attachment.id):
                     add(url)
     for embed in message.embeds:
         # A Discord-hosted proxy or known media CDN only; no external web page.
         for proxy in (embed.image,embed.thumbnail if embed.type in ("image","gifv","video") else None):
             if proxy is not None:
-                add(getattr(proxy,"proxy_url",None))
                 add(getattr(proxy,"url",None))
+                add(getattr(proxy,"proxy_url",None))
     return urls[:4]
 
 
@@ -117,10 +118,13 @@ async def collect_hall_entries(candidates,guild,requester,channels,can_scan_chan
             try:
                 async with asyncio.timeout(12):
                     for url in hall_image_urls(message,cid):
-                        frame=await download_still(session,url)
+                        frame=await download_still(session,url,max_size=(1600,1600))
                         if frame is not None:
                             break
             except (asyncio.TimeoutError,TypeError,ValueError,AttributeError,OSError):
                 pass
-            result.append(HallEntry(count,mid,cid,preview,frame))
+            author_name=next((value for value in (getattr(message.author,"display_name",None),
+                                getattr(message.author,"name",None)) if isinstance(value,str) and value.strip()),
+                             "Ismeretlen szerző")
+            result.append(HallEntry(count,mid,cid,preview,frame,author_name))
     return result

@@ -29,6 +29,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         second=message(101,2,"Approved candidate")
         for msg,count in ((first,22),(second,11)):
             msg.clean_content=msg.content;msg.embeds=[]
+            msg.author.display_name="Poster"
             msg.reactions=[MagicMock(emoji="😂",count=count)]
         chat.history.side_effect=lambda **kw:iter_async([first,second])
         chat.fetch_message=AsyncMock(side_effect=lambda mid:{100:first,101:second}[mid])
@@ -59,7 +60,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 view=kwargs.get("view")
                 if isinstance(view,HallReviewView):
                     seen["hall"]=view
-                    self.assertIn("file",kwargs)
+                    self.assertIn("files",kwargs)
                     hall_ready.set()
                 if isinstance(view,ScreenshotVote):
                     seen["screenshot"]=view
@@ -96,6 +97,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(posts),2)
             self.assertEqual([len(x[1]) for x in posts],[10,2])
             self.assertIn("/10/101",posts[0][0])
+            self.assertIn("Poster",posts[0][1][2][2])
             self.assertNotIn("[H1](https://discord.com/channels/42/10/100)",posts[0][0])
             self.assertNotIn("Összesítés",posts[0][0])
             self.assertEqual(posts[1][1][-1][0],"wrapped-extra-screenshots.png")
@@ -110,6 +112,26 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             preview=await run_and_review(None)
             public=await run_and_review(chat)
             self.assertEqual(preview,public)
+
+    async def test_twenty_card_package_is_split_into_exactly_two_messages(self):
+        guild=mock_guild();chat=mock_channel(10);guild.text_channels=[chat]
+        requester=MagicMock();requester.send=AsyncMock(return_value=AsyncMock())
+        cog=Wrapped(MagicMock())
+        now=ts(2026,12,24)
+        from utils.wrapped import WrappedStats
+        stats=WrappedStats(2026,now)
+        config={"year":2026,"games":{"1":["Game"]}}
+        main=[(f"main-{i}.png",b"data",f"Main {i}") for i in range(14)]
+        bonus=[(f"bonus-{i}.png",b"data",f"Bonus {i}") for i in range(6)]
+        with patch("cogs.wrapped.load_config",return_value=config),patch("cogs.wrapped.load_hall_exclusions",return_value=set()),patch.object(
+                cog,"run",new=AsyncMock(return_value=(stats,[chat],set(),"**Szerver Wrapped 2026**",main,set()))),patch.object(
+                cog,"run_extras",new=AsyncMock(return_value=bonus)):
+            await cog.run_package(guild,requester,AsyncMock(),2026,now,config,set(),False,chat)
+        self.assertEqual(chat.send.await_count,2)
+        self.assertEqual([len(call.kwargs["files"]) for call in chat.send.call_args_list],[10,10])
+        self.assertEqual([f.filename for call in chat.send.call_args_list for f in call.kwargs["files"]],
+                         [name for name,_,_ in main+bonus])
+        self.assertIn("Folytatás",chat.send.call_args_list[1].args[0])
 
     async def test_review_timeout_never_publishes_any_cards(self):
         guild=mock_guild();chat=mock_channel(10);guild.text_channels=[chat]
