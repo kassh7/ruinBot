@@ -8,6 +8,7 @@ from PIL import Image
 
 from cogs.wrapped import Wrapped, build_embed, discover_channels, public_channel
 from utils.wrapped import Sample, WrappedStats, gif_key, year_window
+from utils.wrapped_cards import render_cards
 
 
 def ts(year, month=1, day=1, hour=12, minute=0):
@@ -97,6 +98,26 @@ class StatsTests(unittest.TestCase):
         self.assertNotIn("@everyone",embed.fields[4].value)
         self.assertEqual(Image.open(s.heatmap()).size, (880,330))
         self.assertEqual(Image.open(s.wordcloud(42)).size,(1024,768))
+
+    def test_infographic_handles_empty_and_long_unicode_names(self):
+        for stats in (self.stats, WrappedStats(2026,ts(2026,12,24))):
+            if stats is not self.stats:
+                stats.add(Sample(1,1,2,ts(2026,6),"teszt 😂",reactions=(("😂",3),)))
+            cards = render_cards(stats,42,1,{2:"őű"*50},{1:"長い名前"*20})
+            self.assertEqual(len(cards),10)
+            for card in cards:
+                self.assertLess(len(card.getvalue()), 2*1024*1024)
+                im=Image.open(card)
+                self.assertEqual(im.size,(1080,1350))
+                im.verify()
+
+    def test_space_art_assets_and_doodles_are_available(self):
+        from utils.wrapped_cards import spacecraft_doodle, space_background
+        self.assertEqual(space_background(1).size,(1080,1350))
+        for kind in range(4):
+            art=spacecraft_doodle(kind)
+            self.assertEqual(art.mode,"RGBA")
+            self.assertLessEqual(max(art.size),142)
 
     def test_empty_report_does_not_divide_by_zero(self):
         self.assertEqual(len(build_embed(self.stats,42,0).fields),10)
@@ -214,10 +235,18 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         guild.text_channels = [channel]
         channel.history.side_effect = lambda **kw: iter_async([message(1,2)])
         status = AsyncMock()
+        rendered = []
+        async def capture(**kw):
+            for f in kw.get("attachments", []):
+                rendered.append((f.filename, Image.open(f.fp).size, f.description))
+        status.edit.side_effect = capture
         await cog.run(guild,MagicMock(),channel,status,2026,ts(2026,12,24))
         final = status.edit.call_args.kwargs
-        self.assertEqual(len(final["embed"].fields),10)
-        self.assertEqual({f.filename for f in final["attachments"]},{"wrapped-heatmap.png","wrapped-wordcloud.png"})
+        self.assertNotIn("embed", final)
+        self.assertEqual(len(rendered),10)
+        self.assertEqual({f[0] for f in rendered},{f"wrapped-{i:02}.png" for i in range(1,11)})
+        self.assertTrue(all(size == (1080,1350) and desc for _, size, desc in rendered))
+        self.assertIn("[D1]", final["content"])
         self.assertFalse(final["allowed_mentions"].everyone)
         for file in final["attachments"]:
             file.close()
@@ -312,7 +341,7 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.defer.assert_awaited_once_with(ephemeral=True)
         interaction.response.send_message.assert_awaited_once()
         await task
-        self.assertEqual(len(status.edit.call_args.kwargs["embed"].fields),10)
+        self.assertEqual(len(status.edit.call_args.kwargs["attachments"]),10)
         for file in status.edit.call_args.kwargs["attachments"]:
             file.close()
         self.assertEqual(cog.jobs,{})

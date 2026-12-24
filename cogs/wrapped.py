@@ -3,12 +3,14 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, Sample, WrappedStats, ranked
+from utils.wrapped_cards import render_cards
 from utils.wordcloud import BUDAPEST
 
 log = logging.getLogger(__name__)
@@ -256,9 +258,20 @@ class Wrapped(commands.Cog):
                 await status.edit(content="Nincs üzenet a megadott évben az olvasható nyilvános csatornákon.")
                 return
             await status.edit(content="📊 Beolvasva, rajzolom az összefoglalót…")
-            cloud, heatmap = await asyncio.gather(
-                asyncio.to_thread(stats.wordcloud, guild.id),
-                asyncio.to_thread(stats.heatmap),
+            # Resolve current names on the event loop; do not make network requests or
+            # fetch avatars. Departed members fall back to their IDs.
+            channel_names = {}
+            for cid in stats.channels:
+                ch = guild.get_channel(cid) or guild.get_thread(cid)
+                if ch is not None and isinstance(ch.name, str):
+                    channel_names[cid] = ch.name
+            author_names = {}
+            for uid in stats.authors:
+                member = guild.get_member(uid)
+                if member is not None and isinstance(member.display_name, str):
+                    author_names[uid] = member.display_name
+            cards = await asyncio.to_thread(
+                render_cards, stats, guild.id, len(channels), channel_names, author_names
             )
             # Recheck current permissions immediately before publishing; do not use
             # previously cached data if a channel has since become restricted.
@@ -270,12 +283,37 @@ class Wrapped(commands.Cog):
                     or any(fresh(c) is None or not public_channel(fresh(c),guild,requester) for c in channels)):
                 await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
                 return
-            embed = build_embed(stats, guild.id, len(channels))
-            attachments = [discord.File(heatmap, filename="wrapped-heatmap.png")]
-            if cloud:
-                attachments.append(discord.File(cloud, filename="wrapped-wordcloud.png"))
-                embed.set_image(url="attachment://wrapped-wordcloud.png")
-            await status.edit(content=None, embed=embed, attachments=attachments, allowed_mentions=NO_MENTIONS)
+            # The prior text representation doubles as accessible image descriptions;
+            # only the infographic cards and clickable references appear in the chat.
+            alt = build_embed(stats, guild.id, len(channels))
+            attachments = []
+            for i, card in enumerate(cards, 1):
+                field = alt.fields[i-1]
+                desc = f"{field.name}: {field.value}"
+                desc = re.sub(r"<@(\d+)>", lambda match: _safe(
+                    author_names.get(int(match.group(1)), f"tag {match.group(1)}")), desc)
+                desc = re.sub(r"<#(\d+)>", lambda match: "#" + _safe(
+                    channel_names.get(int(match.group(1)), f"csatorna {match.group(1)}")), desc)
+                attachments.append(discord.File(card, filename=f"wrapped-{i:02}.png",
+                                                description=desc[:1024]))
+            links = []
+            for i, (_, mid, cid) in enumerate(stats.reaction_hall(), 1):
+                links.append(f"[H{i}]({jump(guild.id, cid, mid)})")
+            busy = stats.busiest_day()
+            if busy:
+                links.append(f"[D1]({jump(guild.id, busy[4], busy[3])})")
+            for i, (key, n) in enumerate([(k,n) for k,n in ranked(stats.gifs,3) if n>1], 1):
+                mid, cid = stats.gif_example[key]
+                links.append(f"[G{i}]({jump(guild.id, cid, mid)})")
+            content = f"**Szerver Wrapped {year}**"
+            if links:
+                content += "\nUgrólinkek: " + " · ".join(links)
+            try:
+                await status.edit(content=content, attachments=attachments,
+                                  suppress=True, allowed_mentions=NO_MENTIONS)
+            finally:
+                for attachment in attachments:
+                    attachment.close()
         except asyncio.CancelledError:
             try:
                 await status.edit(content="A Wrapped beolvasása megszakadt. Nem készült részleges eredmény.")
@@ -313,8 +351,8 @@ class Wrapped(commands.Cog):
             return
         perms = destination.permissions_for(guild.me)
         can_send = perms.send_messages_in_threads if isinstance(destination, discord.Thread) else perms.send_messages
-        if not (can_send and perms.embed_links and perms.attach_files):
-            await interaction.response.send_message("Üzenetküldés, embed és csatolmány jog kell a botnak itt.", ephemeral=True)
+        if not (can_send and perms.attach_files):
+            await interaction.response.send_message("Üzenetküldés és csatolmány jog kell a botnak itt.", ephemeral=True)
             return
         if guild.id in self.jobs:
             await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.", ephemeral=True)
