@@ -156,7 +156,7 @@ class TestCheckpointCog(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(old.history.call_args.kwargs["after"],new.history.call_args.kwargs["after"])
         self.assertEqual(stats.authors,{2:2,3:1})
 
-    async def test_public_scope_skips_age_restricted_and_configured_sources(self):
+    async def test_scope_includes_age_restricted_unless_explicitly_configured(self):
         guild=mock_guild()
         normal,nsfw,configured=mock_channel(10),mock_channel(11),mock_channel(12)
         nsfw.is_nsfw.return_value=True
@@ -164,7 +164,7 @@ class TestCheckpointCog(unittest.IsolatedAsyncioTestCase):
         thread=mock_thread(23,configured)
         guild.active_threads.return_value=[thread]
         result=await discover_channels(guild,MagicMock(),{12})
-        self.assertEqual([ch.id for ch in result],[10])
+        self.assertEqual([ch.id for ch in result],[10,11])
 
     async def test_prepare_is_dm_only_and_owner_only(self):
         bot=MagicMock()
