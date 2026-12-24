@@ -10,7 +10,7 @@ import tempfile
 from utils.wrapped import WrappedStats
 
 ROOT=Path("usr/wrapped_checkpoints")
-VERSION=3
+VERSION=5
 
 
 def encode(value):

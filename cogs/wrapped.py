@@ -10,13 +10,18 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, Sample, WrappedStats, ranked
-from utils.wrapped_cards import render_cards
+from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, MAX_HALL_CANDIDATES, Sample, WrappedStats, ranked
+from utils.wrapped_cards import render_cards, wrapped_scope_label
 from utils.wrapped_extras import load_config, excluded_ids, approved_ids
-from utils.wrapped_extra_scan import scan_extras
+from utils.wrapped_extra_scan import scan_extras, resolve_channel
+from utils.wrapped_screenshot_review import send_screenshot_review
 from utils.wrapped_extra_cards import render_extra_cards
 from utils.wrapped_checkpoint import load_checkpoint, save_checkpoint
 from utils.wrapped_gifs import collect_gif_frames
+from utils.wrapped_hall import collect_hall_entries, shareable_excerpt
+from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
+from utils.wrapped_names import current_names
+from utils.wrapped_emoji import collect_asset_frames, emoji_rankings, sticker_rankings
 from utils.wordcloud import BUDAPEST
 
 log = logging.getLogger(__name__)
@@ -192,7 +197,7 @@ def sample_from_message(message, channel):
                           message.type not in (discord.MessageType.default, discord.MessageType.reply)),
         reactions=tuple((str(r.emoji), r.count) for r in message.reactions),
         attachments=tuple((a.filename, a.content_type) for a in message.attachments),
-        stickers=tuple(s.name for s in message.stickers),
+        stickers=tuple((s.name, s.id, s.format.value) for s in message.stickers),
         reply_to=reply,
     )
 
@@ -213,7 +218,7 @@ def _num(value):
     return f"{value:,}".replace(",", " ")
 
 
-def build_embed(stats, guild_id, channel_count):
+def build_embed(stats, guild_id, channel_count, author_names=None, hall_previews=None, hall_entries=None):
     """Ten sections in a single Discord embed, plus optional PNG attachments."""
     year = stats.year
     def user(uid):
@@ -245,9 +250,13 @@ def build_embed(stats, guild_id, channel_count):
           f"Leggyakoribb: {words or 'nincs adat'}\n"
           f"A tavalyinál gyakoribb szavak {year-1}-hez képest: {trends or 'nincs elég adat'}")
 
+    hall_hits=stats.reaction_hall() if hall_entries is None else [entry.hit for entry in hall_entries]
+    if hall_entries is not None:
+        hall_previews={entry.message_id:entry.excerpt for entry in hall_entries}
     field("3 • Hall of Fame",
           _lines([f"{i}. [Üzenet]({jump(guild_id, channel, msg)}) • {_num(n)} reakció"
-                  for i, (n, msg, channel) in enumerate(stats.reaction_hall(), 1)]))
+                  + (f" • {_safe(hall_previews[msg])}" if hall_previews and msg in hall_previews else "")
+                  for i, (n, msg, channel) in enumerate(hall_hits, 1)]))
 
     busy = stats.busiest_day()
     field("4 • A legkaotikusabb nap",
@@ -255,14 +264,14 @@ def build_embed(stats, guild_id, channel_count):
           f"**{busy[0]:%Y.%m.%d.}** • {_num(busy[1])} üzenet\n"
           f"Legpörgősebb: <#{busy[2]}> • [Az aznapi beszélgetés eleje]({jump(guild_id,busy[4],busy[3])})")
 
-    def tokens(counter, limit=3):
+    def tokens(rows):
         return " • ".join(f"{token if CUSTOM_EMOJI.fullmatch(token) else _safe(token)} ×{_num(n)}"
-                          for token, n in ranked(counter, limit)) or "–"
+                          for token, n, _ in rows) or "–"
     gif_rows = [f"[GIF]({jump(guild_id, stats.gif_example[key][1], stats.gif_example[key][0])}) ×{n}"
                 for key, n in ranked(stats.gifs, 3) if n > 1]
     field("5 • Az év mémjei",
-          f"Írt emojik: {tokens(stats.emojis)}\nReakciók: {tokens(stats.reaction_emojis)}\n"
-          f"Matricák: {tokens(stats.stickers)}\nIsmételt GIF-linkek: {' • '.join(gif_rows) or '–'}")
+          f"Írt emojik: {tokens(emoji_rankings(stats.emojis))}\nReakciók: {tokens(emoji_rankings(stats.reaction_emojis))}\n"
+          f"Matricák: {tokens(sticker_rankings(stats))}\nIsmételt GIF-linkek: {' • '.join(gif_rows) or '–'}")
 
     field("6 • Csatornarangsor",
           _lines([f"<#{cid}> • {_num(n)} üzenet ({n/stats.messages:.1%}), "
@@ -288,11 +297,13 @@ def build_embed(stats, guild_id, channel_count):
     field("8 • Hónapról hónapra (kulcsszavak)",
           phrase_line + "\n" + _lines([line[:62] for line in month_terms]))
 
-    posters = _lines([f"{user(uid)} • {_num(n)} üzenet" for uid,n in ranked(stats.authors,3)])
-    average = {uid: stats.author_words[uid]/count for uid,count in stats.authors.items() if count >= 10}
+    eligible = lambda uid: author_names is None or uid in author_names
+    posters = _lines([f"{user(uid)} • {_num(n)} üzenet" for uid,n in ranked(
+        {uid:n for uid,n in stats.authors.items() if eligible(uid)},3)])
+    average = {uid: stats.author_words[uid]/count for uid,count in stats.authors.items() if count >= 10 and eligible(uid)}
     avg = ranked(average, 1)
-    reacted = ranked({uid: n for uid,n in stats.reactions_received.items() if n}, 1)
-    replies = ranked(stats.replies_received(), 1)
+    reacted = ranked({uid: n for uid,n in stats.reactions_received.items() if n and eligible(uid)}, 1)
+    replies = ranked({uid:n for uid,n in stats.replies_received().items() if eligible(uid)}, 1)
     field("9 • A szerver szószátyárai",
           f"Legtöbb üzenet:\n{posters}\n"
           f"Leghosszabb üzenetek átlagosan (min. 10 üzenet): {user(avg[0][0])+' • '+format(avg[0][1],'.1f')+' szó' if avg else '–'}\n"
@@ -478,31 +489,37 @@ class Wrapped(commands.Cog):
                 await status.edit(content="Nincs üzenet a megadott évben a kiválasztott olvasható csatornákon.")
                 return
             await status.edit(content="📊 Beolvasva, előkészítem a GIF-eket és az infografikákat…")
-            # Resolve current names on the event loop; do not make network requests or
-            # fetch avatars. Departed members fall back to their IDs.
-            channel_names = {}
+            # Render current members only in individual leaderboards; keep
+            # everyone's historical traffic in the server-wide aggregates.
+            channel_names = {c.id:c.name for c in channels if isinstance(c.name,str)}
             for cid in stats.channels:
                 ch = guild.get_channel(cid) or guild.get_thread(cid)
                 if ch is not None and isinstance(ch.name, str):
                     channel_names[cid] = ch.name
-            author_names = {}
-            for uid in stats.authors:
-                member = guild.get_member(uid)
-                if member is not None and isinstance(member.display_name, str):
-                    author_names[uid] = member.display_name
-            gif_frames=await collect_gif_frames(stats,guild,requester,channels,gif_preview_channel)
+            author_names = await current_names(guild,stats.authors)
+            hall_candidates=stats.reaction_hall(MAX_HALL_CANDIDATES)
+            hall_exclusions=load_hall_exclusions(guild.id,year)
+            hall_entries, gif_frames, asset_frames = await asyncio.gather(
+                collect_hall_entries(hall_candidates,guild,requester,channels,can_scan_channel,hall_exclusions),
+                collect_gif_frames(stats,guild,requester,channels,gif_preview_channel),
+                collect_asset_frames(stats),
+            )
             cards = await asyncio.to_thread(
                 render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
-                gif_frames=gif_frames
+                gif_frames=gif_frames, hall_entries=hall_entries, asset_frames=asset_frames
             )
+            hall_sources={entry.channel_id for entry in hall_entries if not entry.excerpt.startswith("[Korlátozott csatorna")}
+            excerpt_sources=[ch for ch in channels if ch.id in hall_sources]
             # Recheck current permissions immediately before publishing; do not use
             # previously cached data if a channel has since become restricted.
-            if not await self.scope_unchanged(guild,requester,channels,excluded,destination):
-                await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
+            if (not await self.scope_unchanged(guild,requester,channels,excluded,destination)
+                    or hall_exclusions!=load_hall_exclusions(guild.id,year)
+                    or any(not shareable_excerpt(fresh_channel(guild,ch),guild) for ch in excerpt_sources)):
+                await status.edit(content="A csatornajogok változtak, vagy módosultak a Hall of Fame kizárásai. Nem teszem közzé az eredményt; indítsd újra.")
                 return
             # The prior text representation doubles as accessible image descriptions;
             # only the infographic cards and clickable references appear in the chat.
-            alt = build_embed(stats, guild.id, len(channels))
+            alt = build_embed(stats, guild.id, len(channels), author_names, hall_entries=hall_entries)
             attachments = []
             for i, card in enumerate(cards, 1):
                 field = alt.fields[i-1]
@@ -514,7 +531,7 @@ class Wrapped(commands.Cog):
                 attachments.append(discord.File(card, filename=f"wrapped-{i:02}.png",
                                                 description=desc[:1024]))
             links = []
-            for i, (_, mid, cid) in enumerate(stats.reaction_hall(), 1):
+            for i, (_, mid, cid) in enumerate((entry.hit for entry in hall_entries), 1):
                 links.append(f"[H{i}]({jump(guild.id, cid, mid)})")
             busy = stats.busiest_day()
             if busy:
@@ -533,6 +550,15 @@ class Wrapped(commands.Cog):
             finally:
                 for attachment in attachments:
                     attachment.close()
+            if private and hall_entries:
+                try:
+                    async def unchanged():
+                        return await self.scope_unchanged(guild,requester,channels,excluded,destination)
+                    review=HallReview(guild,requester,year,wrapped_scope_label(stats,len(channels),cutoff),
+                                      channel_names,hall_candidates,channels,cutoff,can_scan_channel,unchanged)
+                    await review.send(hall_entries)
+                except (discord.HTTPException,PermissionError,ValueError):
+                    log.warning("Hall of Fame ellenőrzőnézet nem küldhető")
             return stats,channels,excluded
         except asyncio.CancelledError:
             try:
@@ -610,26 +636,23 @@ class Wrapped(commands.Cog):
             if config.get("voice_log") and voice is None:
                 content+="\nNem találtam felismerhető voice belépést. A voice kártyák kimaradtak."
             if config.get("screenshot_thread"):
-                if not approved:
-                    content+="\nKépernyőképek: ellenőrizd az alábbi jelölteket (személyes adatok is!), majd futtasd újra a parancsot a jóváhagyott üzenet-ID-kkel."
-                if shortlist:
-                    rows=[f"[{mid}]({jump(guild.id,config['screenshot_thread'],mid)}) · {count} reakció"
-                          for mid,count in shortlist]
-                    content+="\n"+ "\n".join(rows)
-                else:
+                if not approved and shortlist:
+                    content+="\nA képernyőképek előnézetét külön DM-ben küldöm ellenőrzésre."
+                elif not shortlist:
                     content+="\nNincs megfelelő képernyőkép-jelölt."
+                elif approved and not screenshots:
+                    content+="\nA jóváhagyott képernyőképeket nem sikerült betölteni."
             try:
-                # Long shortlist is sent separately, still owner-only; Discord has
-                # a 2000-character message limit.
-                if len(content)>1900:
-                    await status.edit(content="**Privát Wrapped bónuszkártyák**", attachments=files, allowed_mentions=NO_MENTIONS)
-                    for i in range(0,len(content.splitlines()),10):
-                        await requester.send("\n".join(content.splitlines()[i:i+10]),allowed_mentions=NO_MENTIONS,suppress_embeds=True)
-                else:
-                    await status.edit(content=content,attachments=files,suppress=True,allowed_mentions=NO_MENTIONS)
+                await status.edit(content=content,attachments=files,suppress=True,allowed_mentions=NO_MENTIONS)
             finally:
                 for f in files:
                     f.close()
+            if config.get("screenshot_thread") and not approved and shortlist:
+                try:
+                    await send_screenshot_review(guild,requester,config,now,shortlist,resolve_channel)
+                except (ValueError,PermissionError,discord.HTTPException):
+                    await requester.send("Nem sikerült a képernyőkép-előnézet. Ellenőrizd a szál hozzáférését.",
+                                         allowed_mentions=NO_MENTIONS)
         except asyncio.CancelledError:
             await status.edit(content="A privát Wrapped megszakadt.")
             raise
@@ -738,6 +761,44 @@ class Wrapped(commands.Cog):
             await interaction.edit_original_response(content="Nem tudtam DM-et küldeni. Engedélyezd a privát üzeneteket.")
             return
         await interaction.edit_original_response(content="Elindult. A kártyákat csak te kapod meg DM-ben.")
+
+    @app_commands.command(name="wrapped_hall_exclude",description="Hall of Fame kizárások mentése, listázása vagy visszavonása.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    @app_commands.describe(ev="Év (üresen az aktuális).",
+                           uzenetek="Üzenet-ID-k vagy Discord üzenetlinkek, vesszővel elválasztva.",
+                           visszaallit="A megadott üzenetek visszaengedése.")
+    async def wrapped_hall_exclude(self,interaction:discord.Interaction,ev:int|None=None,
+                                   uzenetek:str|None=None,visszaallit:bool=False):
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
+            return
+        current=datetime.now(BUDAPEST).year
+        year=ev if ev is not None else current
+        if not 2016<=year<=current:
+            await interaction.response.send_message("Érvénytelen év.",ephemeral=True)
+            return
+        try:
+            if uzenetek:
+                ids=parse_hall_ids(uzenetek,interaction.guild.id)
+                excluded=change_hall_exclusions(interaction.guild.id,year,ids,visszaallit)
+            else:
+                excluded=load_hall_exclusions(interaction.guild.id,year)
+            # IDs only, no raw private content; ephemeral even when listing.
+            text=f"{year} Hall of Fame: {len(excluded)} kizárt üzenet."
+            if excluded:
+                text+="\n"+", ".join(str(mid) for mid in sorted(excluded))
+            if len(text)>1900:
+                with BytesIO(text.encode("utf-8")) as buf:
+                    file=discord.File(buf,filename="hall-kizart.txt")
+                    try:
+                        await interaction.response.send_message("Kizárások listája:",file=file,ephemeral=True)
+                    finally:
+                        file.close()
+            else:
+                await interaction.response.send_message(text,ephemeral=True,allowed_mentions=NO_MENTIONS)
+        except (OSError,ValueError,EOFError):
+            await interaction.response.send_message("Hibás üzenet-ID/link, túl sok kizárás vagy sérült mentés.",ephemeral=True)
 
     @app_commands.command(name="wrapped_scope",description="Privát csatornalista és kizárási okok, üzenetbeolvasás nélkül.")
     @app_commands.guild_only()

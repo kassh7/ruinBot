@@ -12,11 +12,12 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageDraw, ImageFont
 
 from utils.wordcloud import (BUDAPEST, FONT_PATH, STRIP_RE, WORD_RE,
-                             is_excluded_word, tokenize, top_words, render_wordcloud)
+                             MIN_WORD_LEN, MAX_WORD_LEN, top_words, render_wordcloud)
+from utils.wrapped_stopwords import is_wrapped_stopword
 
 
 URL = re.compile(r"https?://[^\s<>]+", re.I)
-CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]{2,32}):(\d{1,20})>")
+CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]{2,32}(?:~\d{1,10})?):(\d{1,20})>")
 # Unicode emoji are approximated without introducing a Unicode-data dependency.
 _EMOJI_BASE = r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u00A9\u00AE\u203C\u2049\u2122\u2139]"
 _EMOJI_PART = _EMOJI_BASE + r"\uFE0F?[\U0001F3FB-\U0001F3FF]?"
@@ -27,6 +28,7 @@ UNICODE_EMOJI = re.compile(
 MONTHS = ("jan", "feb", "márc", "ápr", "máj", "jún", "júl", "aug", "szept", "okt", "nov", "dec")
 DAYS = ("H", "K", "Sze", "Cs", "P", "Szo", "V")
 MAX_PHRASE_KEYS = 100_000
+MAX_HALL_CANDIDATES = 150
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".heic")
 
 
@@ -94,6 +96,8 @@ class WrappedStats:
         self.emojis, self.reaction_emojis, self.stickers, self.gifs = (
             Counter(), Counter(), Counter(), Counter()
         )
+        # Historical Discord sticker IDs/formats for selecting an available preview.
+        self.sticker_variants = defaultdict(Counter)
         self.gif_example = {}
         self.hits = []
         self.message_authors = {}
@@ -106,7 +110,14 @@ class WrappedStats:
         if not self.previous_start <= local < self.end:
             return
         text = sample.text or ""
-        content_words = Counter(key for key, _ in tokenize(text))
+        # Keep a non-word separator so stripped links/mentions/emojis do not
+        # create phrases from non-adjacent words.
+        cleaned = unicodedata.normalize("NFKC", CUSTOM_EMOJI.sub(" / ", STRIP_RE.sub(" / ", text)))
+        matches = list(WORD_RE.finditer(cleaned))
+        words = [match.group().casefold() for match in matches]
+        content_words = Counter(word for word in words
+                                if MIN_WORD_LEN <= len(word) <= MAX_WORD_LEN
+                                and not is_wrapped_stopword(word))
         if local < self.start:
             self.previous_messages += 1
             self.previous_authors.add(sample.author)
@@ -116,14 +127,13 @@ class WrappedStats:
         self.messages += 1
         self.words.update(content_words)
         self.month_words[local.month].update(content_words)
-        cleaned = unicodedata.normalize("NFKC", STRIP_RE.sub(" ", text))
-        matches = list(WORD_RE.finditer(cleaned))
         nwords = len(matches)
         for left, right in zip(matches, matches[1:]):
             a, b = left.group().casefold(), right.group().casefold()
             if (not cleaned[left.end():right.start()].isspace()
-                    or not 2 <= len(a) <= 32 or not 2 <= len(b) <= 32
-                    or is_excluded_word(a) or is_excluded_word(b)):
+                    or not MIN_WORD_LEN <= len(a) <= MAX_WORD_LEN
+                    or not MIN_WORD_LEN <= len(b) <= MAX_WORD_LEN
+                    or is_wrapped_stopword(a) or is_wrapped_stopword(b)):
                 continue
             phrase = f"{a} {b}"
             if phrase in self.phrases or len(self.phrases) < MAX_PHRASE_KEYS:
@@ -162,7 +172,14 @@ class WrappedStats:
                 self.images += 1
         self.emojis.update(match.group() for match in CUSTOM_EMOJI.finditer(text))
         self.emojis.update(UNICODE_EMOJI.findall(CUSTOM_EMOJI.sub(" ", URL.sub(" ", text))))
-        self.stickers.update(sample.stickers)
+        for sticker in sample.stickers:
+            # Keep name-only samples usable while retaining actual Discord asset IDs.
+            if isinstance(sticker, tuple):
+                name, sticker_id, format_type = sticker
+                self.stickers[name] += 1
+                self.sticker_variants[name][(sticker_id, format_type)] += 1
+            else:
+                self.stickers[sticker] += 1
         reaction_count = 0
         for emoji, count in sample.reactions:
             if count > 0:
@@ -170,15 +187,18 @@ class WrappedStats:
                 reaction_count += count
         self.reactions_received[sample.author] += reaction_count
         if reaction_count:
-            # At equal counts, prefer the earlier snowflake; retain only five.
+            # Keep a bounded reserve so an excluded winner can be replaced.
             hit = (reaction_count, -sample.id, sample.channel)
-            if len(self.hits) < 5:
+            if len(self.hits) < MAX_HALL_CANDIDATES:
                 heapq.heappush(self.hits, hit)
             elif hit > self.hits[0]:
                 heapq.heapreplace(self.hits, hit)
 
-    def reaction_hall(self):
-        return [(count, -negative_id, channel) for count, negative_id, channel in sorted(self.hits, reverse=True)]
+    def reaction_hall(self, limit=5, excluded=()):
+        """Stable top ranks; retain a bounded reserve for owner review."""
+        excluded=set(excluded)
+        return [(count,-negative_id,channel) for count,negative_id,channel in sorted(self.hits,reverse=True)
+                if -negative_id not in excluded][:limit]
 
     def replies_received(self):
         result = Counter()

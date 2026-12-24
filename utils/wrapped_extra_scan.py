@@ -11,7 +11,9 @@ import discord
 from utils.wrapped_extras import (CreatorStats, VoiceStats, excluded_ids, is_media_attachment,
                                   is_still_attachment, trip_dates)
 from utils.wordcloud import BUDAPEST
+from utils.wrapped_names import current_names, voice_names
 from utils.wrapped_checkpoint import load_extra_checkpoint, save_extra_checkpoint
+from utils.wrapped_screenshot_review import download_screenshot
 
 NO_MENTIONS=discord.AllowedMentions.none()
 
@@ -130,7 +132,9 @@ async def scan_extras(guild,requester,config,now,approved,discover_channels,publ
             await resolve_channel(guild,requester,ch.id)
             for mid in random.sample(sorted(candidates),min(4,len(candidates))):
                 attachment,count=candidates[mid]
-                screenshots.append((await attachment.read(),count))
+                data=await download_screenshot(attachment,ch.id)
+                if data is not None:
+                    screenshots.append((data,count))
     # Recheck source permissions after aggregation and image retrieval.
     for cid in source_channels:
         await resolve_channel(guild,requester,cid)
@@ -149,13 +153,6 @@ async def scan_extras(guild,requester,config,now,approved,discover_channels,publ
     names={}
     members={}
     if voice:
-        for cid in voice.channels:
-            channel=guild.get_channel(cid)
-            # Do not expose names of voice rooms inaccessible to the owner.
-            if channel is not None and channel.permissions_for(requester).view_channel:
-                names[cid]=channel.name
-        for uid in voice.member_days:
-            member=guild.get_member(uid)
-            if member is not None:
-                members[uid]=member.display_name
+        names=await voice_names(guild,requester,voice.channels,config.get("voice_channel_names",{}))
+        members=await current_names(guild,voice.member_days)
     return voice,creators,chat_days,names,members,screenshots,shortlist,cutoff

@@ -118,7 +118,7 @@ class AudienceTests(unittest.IsolatedAsyncioTestCase):
             save.assert_not_called()
         self.assertIn("0 üzenet",status.edit.call_args.kwargs["content"])
         self.assertIn("Nem mentettem",status.edit.call_args.kwargs["content"])
-        self.assertEqual(VERSION,3)
+        self.assertEqual(VERSION,5)
 
     async def test_nonempty_prep_scans_actual_members_shared_chats_and_saves(self):
         self.chat.history.side_effect=lambda **kw:iter_async([message(1,self.alice.id,date=ts(2026,3,1))])

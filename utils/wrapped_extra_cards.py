@@ -104,23 +104,23 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
             c.text(84,408,num(sum(voice.channels.values())),100,True,BG,900)
             c.section(590,"AZ ÖT LEGGYAKRABBAN HASZNÁLT HANGCSATORNA")
             rows=ranked(voice.channels,5)
-            c.rows([(names.get(cid,f"csatorna {cid}"),num(n),n) for cid,n in rows],635,110)
+            c.rows([(names.get(cid,"Törölt / nem elérhető hangcsatorna"),num(n),n) for cid,n in rows],635,110)
             c.text(56,1200,"Az AFK-csatorna nélkül • belépések száma, nem eltöltött idő",24,False,MUTED)
-            alt += ": "+ str(sum(voice.channels.values()))+" csatlakozás; "+", ".join(f"{names.get(cid,cid)}: {n}" for cid,n in rows)
+            alt += ": "+ str(sum(voice.channels.values()))+" csatlakozás; "+", ".join(f"{names.get(cid,'Törölt / nem elérhető hangcsatorna')}: {n}" for cid,n in rows)
         elif key=="voice-members":
             c.section(310,"AKIK A LEGTÖBB NAPON BELÉPTEK")
-            rows=voice.top_members()
+            rows=voice.top_members(members)
             maximum=rows[0][1] if rows else 1
             if not rows:c.text(56,370,"Nincs értékelhető adat.",32,True,MUTED)
             for i,(uid,n) in enumerate(rows):
                 y=350+i*82
                 c.box(56,y,968,72)
                 c.text(75,y+15,f"{i+1:02}.",28,True,c.accent,62)
-                c.text(145,y+12,members.get(uid,f"tag {uid}"),34,True,INK,590)
+                c.text(145,y+12,members[uid],34,True,INK,590)
                 c.text(785,y+12,f"{n} nap",31,True,c.accent,212)
                 c.d.rounded_rectangle((145,y+58,145+max(2,round(590*n/maximum)),y+62),2,fill=c.accent)
             c.text(56,1200,"Minden nap csak egyszer számít, az AFK-csatorna pedig nem.",24,False,MUTED)
-            alt += ": "+", ".join(f"{members.get(uid,uid)}: {n} nap" for uid,n in rows)
+            alt += ": "+", ".join(f"{members[uid]}: {n} nap" for uid,n in rows)
         elif key=="trip":
             trip=config["trip"]
             first,start,end,last=trip_dates(trip)
@@ -169,13 +169,22 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
             alt += ": "+", ".join(f"{name}: {n}" for name,n in rows)
         else:
             c.section(310,"VÁLOGATÁS AZ ÉV GYÖNGYSZEMEIBŐL")
+            count_images=min(4,len(screenshots))
             for i,(data,count) in enumerate(screenshots[:4]):
-                x=56+i%2*492; y=350+i//2*430
-                c.box(x,y,476,410)
+                if count_images==1:
+                    x,y,w,h=56,350,968,840
+                elif count_images==2 or count_images==3 and i==0:
+                    x,y,w,h=56,350+i*430,968,410
+                elif count_images==3:
+                    x,y,w,h=56+(i-1)*492,780,476,410
+                else:
+                    x,y,w,h=56+i%2*492,350+i//2*430,476,410
+                c.box(x,y,w,h)
                 img=decode_screenshot(data)
-                img=ImageOps.contain(img,(444,350),Image.Resampling.LANCZOS)
-                c.image.paste(img,(x+16+(444-img.width)//2,y+12+(350-img.height)//2))
-                c.text(x+16,y+372,f"{count} reakció",24,True,c.accent,444)
+                size=(w-32,h-60)
+                img=ImageOps.contain(img,size,Image.Resampling.LANCZOS)
+                c.image.paste(img,(x+16+(size[0]-img.width)//2,y+12+(size[1]-img.height)//2))
+                c.text(x+16,y+h-38,f"{count} reakció",24,True,c.accent,w-32)
             c.text(56,1210,"Válogatás a jóváhagyott képekből.",24,False,MUTED)
             alt += f": {len(screenshots[:4])} jóváhagyott képernyőkép."
         results.append((f"wrapped-extra-{key}.png",c.png(),alt[:1024]))

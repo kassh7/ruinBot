@@ -56,12 +56,34 @@ class StatsTests(unittest.TestCase):
     def test_recurring_phrases_only_count_adjacent_words_and_cap_memory(self):
         with patch("utils.wrapped.MAX_PHRASE_KEYS", 2):
             self.stats.add(Sample(1,1,2,ts(2026,6),"piros alma piros alma és banán. körte"))
-            self.stats.add(Sample(2,1,2,ts(2026,6),"új kifejezés"))
+            self.stats.add(Sample(2,1,2,ts(2026,6),"zöld kifejezés"))
         self.assertEqual(self.stats.phrases["piros alma"],2)
         self.assertNotIn("alma banán",self.stats.phrases)
         self.assertNotIn("banán körte",self.stats.phrases)
         self.assertTrue(self.stats.phrases_truncated)
         self.assertEqual(len(self.stats.phrases),2)
+
+    def test_wrapped_stopwords_filter_both_years_and_months_without_losing_totals(self):
+        s = self.stats
+        s.add(Sample(1,1,2,ts(2025,5),"Alma és körte you meg sztem alma"))
+        s.add(Sample(2,1,2,ts(2026,6),"MEG egy es amugy mar kb ja in you piros alma és körte"))
+        s.add(Sample(3,1,2,ts(2026,7),"piros alma sztem körte xddddd"))
+        self.assertEqual(s.previous_words,{"alma":2,"körte":1})
+        self.assertEqual(s.words,{"piros":2,"alma":2,"körte":2})
+        self.assertEqual(s.month_words[6],{"piros":1,"alma":1,"körte":1})
+        self.assertEqual(s.month_words[7],{"piros":1,"alma":1,"körte":1})
+        self.assertEqual(s.total_words,18)
+        self.assertEqual(s.author_words[1],18)
+        self.assertEqual(s.phrases,{"piros alma":2})
+
+    def test_wrapped_phrases_do_not_bridge_stripped_markup(self):
+        s = self.stats
+        s.add(Sample(1,1,2,ts(2026,6),"alma https://example.com körte"))
+        s.add(Sample(2,1,2,ts(2026,6),"alma <:not_a_word:33> körte"))
+        s.add(Sample(3,1,2,ts(2026,6),"alma <@99> körte"))
+        self.assertEqual(s.words,{"alma":3,"körte":3})
+        self.assertEqual(s.total_words,6)
+        self.assertFalse(s.phrases)
 
     def test_reaction_hall_is_bounded_and_stable(self):
         for i in reversed(range(1,10)):

@@ -244,10 +244,12 @@ class TestCheckpointCog(unittest.IsolatedAsyncioTestCase):
         thread.history.side_effect=lambda **kw:iter_async([screenshot,chosen])
         status=AsyncMock()
         cfg={"year":2026,"voice_log":10,"source_channel":11,"screenshot_thread":13,"afk_channels":[333]}
-        result=await scan_extras(guild,MagicMock(),cfg,ts(2027,1,1),{9},discover_channels,lambda *a:True,status)
+        with patch("utils.wrapped_extra_scan.download_screenshot",new=AsyncMock(return_value=b"approved")) as download:
+            result=await scan_extras(guild,MagicMock(),cfg,ts(2027,1,1),{9},discover_channels,lambda *a:True,status)
+            download.assert_awaited_once_with(approved_attachment,thread.id)
         self.assertEqual(result[0].channels,{444:1})
         self.assertEqual(result[1].top(),[("ArtistName",1)])
         self.assertEqual(result[5],[(b"approved",0)])
         self.assertEqual({v[0] for v in result[6]},{8,9})
         attachment.read.assert_not_awaited()
-        approved_attachment.read.assert_awaited_once()
+        approved_attachment.read.assert_not_awaited()
