@@ -296,12 +296,12 @@ class Wrapped(commands.Cog):
 
     @app_commands.command(name="wrapped", description="Szerver Wrapped: éves statisztika a nyilvános csatornákból.")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.default_permissions()
     @app_commands.describe(ev="Év (üresen az aktuális év).")
     async def wrapped(self, interaction: discord.Interaction, ev: int | None = None):
         guild, requester, destination = interaction.guild, interaction.user, interaction.channel
-        if not requester.guild_permissions.manage_guild:
-            await interaction.response.send_message("Ehhez Szerver kezelése jog kell.", ephemeral=True)
+        if not await self.bot.is_owner(requester):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.", ephemeral=True)
             return
         now = datetime.now(timezone.utc)
         year = ev if ev is not None else now.astimezone(BUDAPEST).year
@@ -335,10 +335,10 @@ class Wrapped(commands.Cog):
 
     @app_commands.command(name="wrapped_cancel", description="Folyamatban lévő éves összefoglaló leállítása.")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.default_permissions()
     async def wrapped_cancel(self, interaction: discord.Interaction):
-        if not interaction.user.guild_permissions.manage_guild:
-            await interaction.response.send_message("Ehhez Szerver kezelése jog kell.", ephemeral=True)
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.", ephemeral=True)
             return
         task = self.jobs.get(interaction.guild_id)
         if task is None:

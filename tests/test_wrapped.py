@@ -252,20 +252,44 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("embed",status.edit.call_args.kwargs)
         self.assertIn("hiányos",status.edit.call_args.kwargs["content"])
 
-    async def test_command_is_administrative_and_guild_only(self):
+    async def test_commands_are_disabled_by_default_and_guild_only(self):
         cog = Wrapped(MagicMock())
-        self.assertTrue(cog.wrapped.guild_only)
-        self.assertTrue(cog.wrapped.default_permissions.manage_guild)
+        for command in (cog.wrapped, cog.wrapped_cancel):
+            self.assertTrue(command.guild_only)
+            self.assertEqual(command.default_permissions.value, 0)
+
+    async def test_non_owner_even_admin_cannot_start_or_cancel(self):
+        bot = MagicMock()
+        bot.is_owner = AsyncMock(return_value=False)
+        cog = Wrapped(bot)
         interaction = MagicMock()
-        interaction.user.guild_permissions.manage_guild = False
+        interaction.guild_id = 42
+        interaction.user.guild_permissions = discord.Permissions.all()
         interaction.response.send_message = AsyncMock()
-        await Wrapped.wrapped.callback(cog,interaction,2026)
-        interaction.response.send_message.assert_awaited_once()
-        self.assertTrue(interaction.response.send_message.call_args.kwargs["ephemeral"])
-        self.assertEqual(cog.jobs,{})
+        interaction.response.defer = AsyncMock()
+        interaction.channel.send = AsyncMock()
+        task = asyncio.create_task(asyncio.sleep(30))
+        cog.jobs[42] = task
+        try:
+            await Wrapped.wrapped.callback(cog,interaction,2026)
+            await Wrapped.wrapped_cancel.callback(cog,interaction)
+            self.assertEqual(bot.is_owner.await_count, 2)
+            self.assertEqual(interaction.response.send_message.await_count, 2)
+            for call in interaction.response.send_message.await_args_list:
+                self.assertTrue(call.kwargs["ephemeral"])
+                self.assertIn("tulajdonosa",call.args[0])
+            interaction.response.defer.assert_not_awaited()
+            interaction.channel.send.assert_not_awaited()
+            self.assertIs(cog.jobs[42], task)
+            self.assertFalse(task.done())
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
 
     async def test_command_starts_an_ordinary_message_and_rejects_duplicate(self):
-        cog = Wrapped(MagicMock())
+        bot = MagicMock()
+        bot.is_owner = AsyncMock(return_value=True)
+        cog = Wrapped(bot)
         guild = mock_guild()
         channel = mock_channel(10)
         guild.text_channels = [channel]
@@ -274,7 +298,7 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         interaction.guild = guild
         interaction.guild_id = guild.id
         interaction.channel = channel
-        interaction.user.guild_permissions.manage_guild = True
+        interaction.user.guild_permissions.manage_guild = False
         interaction.response.defer = AsyncMock()
         interaction.response.send_message = AsyncMock()
         interaction.edit_original_response = AsyncMock()
@@ -316,10 +340,12 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cog.jobs,{})
 
     async def test_cancel_does_not_initiate_new_scan(self):
-        cog = Wrapped(MagicMock())
+        bot = MagicMock()
+        bot.is_owner = AsyncMock(return_value=True)
+        cog = Wrapped(bot)
         interaction = MagicMock()
         interaction.guild_id = 42
-        interaction.user.guild_permissions.manage_guild = True
+        interaction.user.guild_permissions.manage_guild = False
         interaction.response.send_message = AsyncMock()
         task = asyncio.create_task(asyncio.sleep(30))
         cog.jobs[42] = task

@@ -10,7 +10,7 @@ Ha a csatornát üresen hagyod, minden olvasható csatornát néz. Ha szöveges 
 
 ### Szerver Wrapped
 - `/wrapped ev:2026` — tízrészes éves szerverösszefoglaló; az év elhagyva az aktuális budapesti év.
-- `/wrapped_cancel` — a jelenlegi beolvasás megszakítása; mindkét parancshoz Szerver kezelése (Manage Server) kell.
+- `/wrapped_cancel` — a jelenlegi beolvasás megszakítása; mindkét parancsot kizárólag a bot tulajdonosa használhatja (a bot saját tulajdonos-ellenőrzése alapján). Alapból le vannak tiltva a normál tagoknak; Discord-adminok láthatják őket, de nem futtathatják, ha nem a bot tulajdonosai. Ha a bot tulajdonosa nem admin az adott szerveren, a szerver Integrációk beállításaiban külön engedélyezni kell neki a két slash parancsot. A kész összefoglaló továbbra is nyilvános.
 
 A bot az adott és az előző naptári év elérhető üzeneteit olvassa (Budapest idő szerint, az indítás pillanatáig), egyszerre legfeljebb négy csatornában. Csak mindenki számára olvasható csatornákat, azok nyilvános aktív/archivált szálait és fórumposztjait veszi figyelembe, kizárja a privát szálakat, valamint a megtekintési vagy előzményjogot tiltó role-/tag-felülírásokat. Csak ilyen csatornában indítható és publikálható. Közzététel előtt újra ellenőrzi a jogokat. Nem menti a nyers üzeneteket, és nem használja/módosítja a szófelhő SQLite indexét; minden futás friss előzményből számol. A linkek eredeti üzenetekre mutatnak, nem küld ki üzenetszöveget vagy közvetlen GIF-URL-t. A ranglista nem pingeli a tagokat.
 
