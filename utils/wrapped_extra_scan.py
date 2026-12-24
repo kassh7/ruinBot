@@ -42,7 +42,7 @@ async def history(channel,start,end):
 
 
 async def scan_extras(guild,requester,config,now,approved,discover_channels,public_channel,status,
-                      prepare=False,fresh=False,precomputed_chat=None,precomputed_channels=None):
+                      prepare=False,fresh=False,precomputed_chat=None,precomputed_channels=None,persist=False):
     year=config["year"]
     start=datetime(year,1,1,tzinfo=BUDAPEST)
     end=min(datetime(year+1,1,1,tzinfo=BUDAPEST),now)
@@ -101,6 +101,23 @@ async def scan_extras(guild,requester,config,now,approved,discover_channels,publ
             async with asyncio.TaskGroup() as group:
                 for ch in public_channels:
                     group.create_task(worker(ch))
+    async def check_sources():
+        # Recheck source permissions after aggregation and image retrieval.
+        for cid in source_channels:
+            await resolve_channel(guild,requester,cid)
+        for channel in public_channels:
+            current=(guild.get_thread(channel.id) or channel) if isinstance(channel,discord.Thread) else guild.get_channel(channel.id)
+            allowed=public_channel(current,guild,requester) if current is not None else False
+            if inspect.isawaitable(allowed):
+                allowed=await allowed
+            if not allowed:
+                raise PermissionError("Source permissions changed")
+    # Persist completed aggregates independently of screenshot selection and
+    # rendering, after confirming the configured sources are still readable.
+    if prepare or persist:
+        await check_sources()
+        await asyncio.to_thread(save_extra_checkpoint,guild.id,config,end,trip_ids,voice,creators,chat_days)
+
     if "screenshot_thread" in config and not prepare:
         await status.edit(content="📊 Privát Wrapped: képernyőkép-jelöltek…")
         ch=await resolve_channel(guild,requester,config["screenshot_thread"])
@@ -135,18 +152,9 @@ async def scan_extras(guild,requester,config,now,approved,discover_channels,publ
                 data=await download_screenshot(attachment,ch.id)
                 if data is not None:
                     screenshots.append((data,count))
-    # Recheck source permissions after aggregation and image retrieval.
-    for cid in source_channels:
-        await resolve_channel(guild,requester,cid)
-    for channel in public_channels:
-        current=(guild.get_thread(channel.id) or channel) if isinstance(channel,discord.Thread) else guild.get_channel(channel.id)
-        allowed=public_channel(current,guild,requester) if current is not None else False
-        if inspect.isawaitable(allowed):
-            allowed=await allowed
-        if not allowed:
-            raise PermissionError("Source permissions changed")
-    if prepare:
-        await asyncio.to_thread(save_extra_checkpoint,guild.id,config,end,trip_ids,voice,creators,chat_days)
+    # Screenshot resolution is always current and never stored in a checkpoint.
+    if not prepare:
+        await check_sources()
     if voice is not None and not voice.recognized:
         # An unknown/unpopulated log is not zero activity.
         voice=None
