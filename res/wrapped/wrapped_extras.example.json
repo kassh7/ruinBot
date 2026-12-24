@@ -1,0 +1,23 @@
+{
+  "year": 2026,
+  "voice_log": "111111111111111111",
+  "source_channel": "222222222222222222",
+  "screenshot_thread": "333333333333333333",
+  "afk_channels": ["444444444444444444"],
+  "excluded_channels": [],
+  "games": {
+    "1": ["Game A"],
+    "2": ["Game B", "Game C"]
+  },
+  "game_art": {
+    "1": ["game-a.jpg"],
+    "2": ["game-b.jpg", "game-c.jpg"]
+  },
+  "screenshot_title": "Hall of Shame",
+  "trip": {
+    "title": "Community trip",
+    "start": "2026-06-08",
+    "end": "2026-06-16",
+    "travelers": 5
+  }
+}
