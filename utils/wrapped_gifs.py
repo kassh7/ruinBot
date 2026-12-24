@@ -36,7 +36,7 @@ def allowed_media_url(url):
         return False
 
 
-def first_still(data):
+def first_still(data,max_size=(640,480)):
     """Choose an early real frame (when available), never reconstruct animation."""
     if len(data)>MAX_BYTES:
         return None
@@ -50,7 +50,7 @@ def first_still(data):
                 try:img.seek(2)
                 except EOFError:img.seek(0)
             frame=ImageOps.exif_transpose(img).convert("RGB")
-            frame.thumbnail((640,480),Image.Resampling.LANCZOS)
+            frame.thumbnail(max_size,Image.Resampling.LANCZOS)
             return frame
     except (OSError,ValueError,EOFError,SyntaxError,Image.DecompressionBombError):
         return None
@@ -89,7 +89,7 @@ def candidate_urls(message,key):
     return found[:4]
 
 
-async def download_still(session,url):
+async def download_still(session,url,max_size=(640,480)):
     if not allowed_media_url(url):
         return None
     try:
@@ -102,7 +102,7 @@ async def download_still(session,url):
                 if len(data)+len(chunk)>MAX_BYTES:
                     return None
                 data.extend(chunk)
-        return await asyncio.to_thread(first_still,bytes(data))
+        return await asyncio.to_thread(first_still,bytes(data),max_size)
     except (aiohttp.ClientError,asyncio.TimeoutError):
         return None
 

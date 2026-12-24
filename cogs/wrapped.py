@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.wrapped import CUSTOM_EMOJI, DAYS, MONTHS, MAX_HALL_CANDIDATES, Sample, WrappedStats, ranked
-from utils.wrapped_cards import render_cards, wrapped_scope_label
+from utils.wrapped_cards import render_cards, wrapped_scope_label, hall_page_groups
 from utils.wrapped_extras import load_config, excluded_ids, approved_ids
 from utils.wrapped_extra_scan import scan_extras, resolve_channel
 from utils.wrapped_screenshot_review import send_screenshot_review
@@ -251,10 +251,13 @@ def build_embed(stats, guild_id, channel_count, author_names=None, hall_previews
           f"A tavalyinál gyakoribb szavak {year-1}-hez képest: {trends or 'nincs elég adat'}")
 
     hall_hits=stats.reaction_hall() if hall_entries is None else [entry.hit for entry in hall_entries]
+    hall_authors={}
     if hall_entries is not None:
         hall_previews={entry.message_id:entry.excerpt for entry in hall_entries}
+        hall_authors={entry.message_id:entry.author_name for entry in hall_entries}
     field("3 • Hall of Fame",
           _lines([f"{i}. [Üzenet]({jump(guild_id, channel, msg)}) • {_num(n)} reakció"
+                  + (f" • {_safe(hall_authors[msg])}" if msg in hall_authors else "")
                   + (f" • {_safe(hall_previews[msg])}" if hall_previews and msg in hall_previews else "")
                   for i, (n, msg, channel) in enumerate(hall_hits, 1)]))
 
@@ -535,7 +538,8 @@ class Wrapped(commands.Cog):
                 await status.edit(content="📊 Rajzolom a végleges infografikákat…")
             cards = await asyncio.to_thread(
                 render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
-                gif_frames=gif_frames, hall_entries=hall_entries, asset_frames=asset_frames
+                gif_frames=gif_frames, hall_entries=hall_entries, asset_frames=asset_frames,
+                expanded_hall=package
             )
             # Recheck the same configured scope and bot/owner read permissions
             # immediately before publication, and respect current Hall exclusions.
@@ -547,9 +551,14 @@ class Wrapped(commands.Cog):
             # only the infographic cards and clickable references appear in the chat.
             alt = build_embed(stats, guild.id, len(channels), author_names, hall_entries=hall_entries)
             bundles = []
-            for i, card in enumerate(cards, 1):
-                field = alt.fields[i-1]
-                desc = f"{field.name}: {field.value}"
+            hall_groups=hall_page_groups(hall_entries) if package else []
+            descriptions=[f"{field.name}: {field.value}" for field in alt.fields]
+            if package:
+                descriptions[2:3]=[
+                    "Hall of Fame: "+_lines([f"H{rank} • {_safe(entry.author_name)} • "
+                        f"{_num(entry.count)} reakció • {_safe(entry.excerpt)}" for rank,entry in group])
+                    for group in hall_groups]
+            for i, (card,desc) in enumerate(zip(cards,descriptions,strict=True), 1):
                 desc = re.sub(r"<@(\d+)>", lambda match: _safe(
                     author_names.get(int(match.group(1)), f"tag {match.group(1)}")), desc)
                 desc = re.sub(r"<#(\d+)>", lambda match: "#" + _safe(
@@ -762,12 +771,16 @@ class Wrapped(commands.Cog):
                         raise PermissionError("Destination no longer writable")
 
             await verify()
+            # Each Hall media page may expand the base set, but the complete
+            # package still fits at most 20 cards (14 base + 6 bonus).
             # Discord allows ten attachments per message. Dry-run and public
             # delivery use the exact same titles, cards, order and links.
             target=requester if destination is None else destination
-            posts=[(content,main)]
-            if extras:
-                posts.append((f"**Szerver Wrapped {year} | Bónusz**",extras))
+            posts=[(content,main[:10])]
+            remainder=main[10:]+extras
+            if remainder:
+                caption="Folytatás" if len(main)>10 else "Bónusz"
+                posts.append((f"**Szerver Wrapped {year} | {caption}**",remainder))
             for title,bundles in posts:
                 await verify()
                 files=[discord.File(BytesIO(data),filename=name,description=alt) for name,data,alt in bundles]

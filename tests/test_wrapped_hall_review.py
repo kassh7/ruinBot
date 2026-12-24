@@ -1,4 +1,5 @@
 import tempfile
+from io import BytesIO
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,8 +9,9 @@ from PIL import Image
 
 from cogs.wrapped import Wrapped, can_scan_channel, build_embed
 from utils.wrapped import WrappedStats, Sample, MAX_HALL_CANDIDATES
-from utils.wrapped_cards import render_hall_card
+from utils.wrapped_cards import render_hall_card, render_hall_pages, hall_page_groups, render_cards, Card
 from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls
+from utils.wrapped_gifs import first_still
 from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
 from test_wrapped import mock_channel, mock_guild, message, ts, perms
 
@@ -44,6 +46,41 @@ class HallStoreTests(unittest.TestCase):
         self.assertEqual(card.image.getpixel((540,535)),(255,0,0))
         self.assertEqual(card.image.getpixel((294,820)),(0,0,255))
 
+    def test_expanded_hall_images_and_author_labels(self):
+        image=Image.new("RGB",(800,1000),"red")
+        # Small distinctive corners demonstrate no clipping/cropping.
+        image.putpixel((0,0),(0,255,0))
+        entries=[HallEntry(90,1,10,"[Kép vagy csatolmány]",image,"Alice"),
+                 HallEntry(80,2,10,"short message",None,"Bob"),
+                 HallEntry(70,3,10,"another short message",None,"Carol"),
+                 HallEntry(60,4,10,"[Kép vagy csatolmány]",image,"Dave"),
+                 HallEntry(50,5,10,"[Kép vagy csatolmány]",image,"Eve")]
+        groups=hall_page_groups(entries)
+        self.assertEqual([[r for r,_ in g] for g in groups],[[1,2,3],[4],[5]])
+        names=[]
+        original=Card.text
+        def capture(card,x,y,value,*args,**kwargs):
+            names.append(value)
+            return original(card,x,y,value,*args,**kwargs)
+        with patch.object(Card,"text",capture):
+            pages=render_hall_pages(2026,"sample",{10:"general"},entries)
+        self.assertEqual(len(pages),3)
+        self.assertTrue(all(name in names for name in ("Alice","Bob","Carol","Dave","Eve")))
+        self.assertTrue(all(pages[1].image.getpixel((540,y))==(255,0,0) for y in (460,750,1160)))
+        self.assertEqual(pages[1].image.size,(1080,1350))
+        self.assertIn("04/12",names)
+        stats=WrappedStats(2026,ts(2027))
+        cards=render_cards(stats,42,1,{10:"general"},{},hall_entries=entries,expanded_hall=True)
+        self.assertEqual(len(cards),12)
+        # 5 image-only Hall winners cannot expand the base beyond 14 cards.
+        self.assertEqual(len(hall_page_groups([HallEntry(10,i,10,"[Kép]",image) for i in range(5)])),5)
+
+    def test_higher_resolution_hall_decode_preserves_more_detail_than_gif_thumbnail(self):
+        data=BytesIO()
+        Image.new("RGB",(1200,1500),"red").save(data,"PNG")
+        self.assertEqual(first_still(data.getvalue()).size,(384,480))
+        self.assertEqual(first_still(data.getvalue(),(1600,1600)).size,(1200,1500))
+
     def test_only_attachment_metadata_and_discord_embed_media(self):
         msg=message(7,1,"https://evil.invalid/img.png")
         att=MagicMock()
@@ -51,7 +88,7 @@ class HallStoreTests(unittest.TestCase):
         att.proxy_url="https://media.discordapp.net/attachments/10/9/example.png"
         att.url="https://cdn.discordapp.com/attachments/10/9/example.png"
         msg.attachments=[att];msg.embeds=[]
-        self.assertEqual(hall_image_urls(msg,10),[att.proxy_url,att.url])
+        self.assertEqual(hall_image_urls(msg,10),[att.url,att.proxy_url])
         self.assertEqual(hall_image_urls(msg,11),[])
 
 
@@ -66,14 +103,17 @@ class HallReviewTests(unittest.IsolatedAsyncioTestCase):
                 raise discord.NotFound(MagicMock(status=404,reason="Not Found"),"not found")
             m=message(mid,1,"hello")
             m.clean_content="hello";m.embeds=[]
+            m.author.display_name="Actual poster"
             return m
         ch.fetch_message=AsyncMock(side_effect=fetch)
         candidates=[(100-i,i,10) for i in range(1,10)]
         entries=await collect_hall_entries(candidates,guild,requester,[ch],can_scan_channel,{1})
         self.assertEqual([e.message_id for e in entries],[3,4,5,6,7])
+        self.assertTrue(all(e.author_name=="Actual poster" for e in entries))
         self.assertNotIn(1,[call.args[0] for call in ch.fetch_message.await_args_list])
         s=WrappedStats(2026,ts(2027))
         self.assertIn("/10/3",build_embed(s,42,1,hall_entries=entries).fields[2].value)
+        self.assertIn("Actual poster",build_embed(s,42,1,hall_entries=entries).fields[2].value)
         self.assertNotIn("/10/1",build_embed(s,42,1,hall_entries=entries).fields[2].value)
 
     async def test_review_excludes_by_id_and_refreshes(self):

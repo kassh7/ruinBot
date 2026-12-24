@@ -1,4 +1,4 @@
-"""Render ten deterministic, mobile-first infographic cards with bundled fonts."""
+"""Render deterministic, mobile-first infographic cards with bundled fonts."""
 from datetime import datetime
 from io import BytesIO
 from functools import lru_cache
@@ -229,7 +229,7 @@ def wrapped_scope_label(stats,channel_count,checkpoint_cutoff=None,sample=False)
     return scope
 
 
-def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=None):
+def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=None,authors=None):
     """Five photo-friendly tiles: the winner spans the full width."""
     c=Card(3,"Hall of Fame",year,scope)
     c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
@@ -242,7 +242,9 @@ def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=
             x,y,w,h=56+(i-1)%2*492,666+(i-1)//2*280,476,266
         c.box(x,y,w,h)
         c.text(x+16,y+11,f"H{i+1} · #{channels.get(cid,f'csatorna {cid}')}",28,True,INK,w-32)
-        c.text(x+16,y+48,f"{num(n)} reakció",25,True,c.accent,w-32)
+        c.text(x+16,y+48,f"{num(n)} reakció",25,True,c.accent,150)
+        if authors and mid in authors:
+            c.text(x+175,y+48,authors[mid],25,True,INK,w-191)
         # Keep the entire image visible; no automatic cropping.
         frame=frames.get(mid)
         preview=previews.get(mid,"[Nincs előnézet]")
@@ -266,15 +268,81 @@ def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=
     return c
 
 
-def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None, hall_previews=None, asset_frames=None, hall_entries=None):
+def hall_page_groups(entries):
+    """Keep rankings in order; one large image per page, compact short text after it."""
+    groups=[]
+    for rank,entry in enumerate(entries or [],1):
+        if entry.frame is not None:
+            groups.append([(rank,entry)])
+        elif not groups or (groups[-1][0][1].frame is not None
+                            and (len(groups[-1])>=3 or len(entry.excerpt)>100)):
+            groups.append([(rank,entry)])
+        else:
+            groups[-1].append((rank,entry))
+    return groups or [[]]
+
+
+def render_hall_pages(year,scope,channels,entries,start_page=3,total=None):
+    """Media gets near full-page space instead of tiny thumbnails; never crop."""
+    groups=hall_page_groups(entries)
+    total=total if total is not None else 9+len(groups)
+    pages=[]
+    for offset,group in enumerate(groups):
+        c=Card(start_page+offset,"Hall of Fame",year,scope,total=total)
+        c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
+        if not group:
+            c.text(60,360,"Nincs adat.",38,True,MUTED)
+        def heading(rank,entry,x,y,w):
+            label=channels.get(entry.channel_id,f"csatorna {entry.channel_id}")
+            c.text(x+18,y+12,f"H{rank} · #{label}",29,True,INK,w-330)
+            c.text(x+18,y+50,entry.author_name,29,True,c.accent,w-36)
+            c.text(x+w-300,y+12,f"{num(entry.count)} reakció",27,True,c.accent,280)
+        if group and group[0][1].frame is not None:
+            rank,entry=group[0]
+            text_count=len(group)-1
+            main_h=864-text_count*155
+            c.box(56,350,968,main_h)
+            heading(rank,entry,56,350,968)
+            has_text=bool(entry.excerpt and not entry.excerpt.startswith("["))
+            # Reserve text space only if the message actually contains words.
+            caption_h=105 if has_text else 0
+            area_w,area_h=936,main_h-100-caption_h
+            frame=ImageOps.contain(entry.frame.convert("RGB"),(area_w,area_h),Image.Resampling.LANCZOS)
+            c.image.paste(frame,(72+(area_w-frame.width)//2,440+(area_h-frame.height)//2))
+            if has_text:
+                c.excerpt(74,350+main_h-caption_h+5,entry.excerpt,width=932,lines=3,size=25)
+            for i,(r,item) in enumerate(group[1:]):
+                y=350+main_h+12+i*155
+                c.box(56,y,968,143)
+                heading(r,item,56,y,968)
+                c.excerpt(74,y+89,item.excerpt,width=932,lines=2,size=23)
+        elif group:
+            # One column, not a row of tiny tiles. Give a long post more space.
+            gap=12
+            weights=[max(2,min(6,2+len(item.excerpt)//72)) for _,item in group]
+            minimum=145
+            available=864-gap*(len(group)-1)-minimum*len(group)
+            heights=[minimum+round(available*weight/sum(weights)) for weight in weights]
+            y=350
+            for (r,item),h in zip(group,heights):
+                c.box(56,y,968,h)
+                heading(r,item,56,y,968)
+                c.excerpt(74,y+91,item.excerpt,width=932,lines=max(1,(h-100)//32),size=27)
+                y+=h+gap
+        pages.append(c)
+    return pages
+
+
+def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None, hall_previews=None, asset_frames=None, hall_entries=None, expanded_hall=False):
     """IDs resolved on the event loop; rendering itself is CPU-only."""
     year=stats.year
     scope=wrapped_scope_label(stats,channel_count,checkpoint_cutoff,sample)
     channel=lambda cid: "#"+channels.get(cid,f"csatorna {cid}")
     author=lambda uid: "@"+authors.get(uid,f"tag {uid}")
     cards=[]
+    total=9+len(hall_page_groups(hall_entries)) if expanded_hall else 10
     def new(title):
-        c=Card(len(cards)+1,title,year,scope)
+        c=Card(len(cards)+1,title,year,scope,total=total)
         cards.append(c)
         return c
 
@@ -335,7 +403,11 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     hits=stats.reaction_hall() if hall_entries is None else [entry.hit for entry in hall_entries]
     previews=(hall_previews or {}) if hall_entries is None else {entry.message_id:entry.excerpt for entry in hall_entries}
     frames={} if hall_entries is None else {entry.message_id:entry.frame for entry in hall_entries}
-    cards.append(render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff))
+    if expanded_hall:
+        cards.extend(render_hall_pages(year,scope,channels,hall_entries,len(cards)+1,total))
+    else:
+        cards.append(render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff,
+                                      {entry.message_id:entry.author_name for entry in hall_entries or []}))
 
     c=new("A legkaotikusabb nap")
     busy=stats.busiest_day()
