@@ -1,4 +1,4 @@
-"""Bounded current-message excerpts, fetched only for the five existing winners."""
+"""Bounded current-message excerpts and media from the selected Wrapped sources."""
 import re
 import unicodedata
 
@@ -28,43 +28,6 @@ def message_excerpt(message):
         return "[Nincs szöveges tartalom]"
     return text if len(text)<=350 else text[:349].rstrip()+"…"
 
-
-def shareable_excerpt(channel,guild):
-    """Raw excerpts have a stricter scope than aggregate counts.
-
-    A restricted source's link and count can still be shown, but not its words.
-    """
-    if isinstance(channel,discord.Thread):
-        if channel.is_private():
-            return False
-        channel=guild.get_channel(channel.parent_id)
-    if channel is None or getattr(channel,"is_nsfw",lambda:False)() is True:
-        return False
-    permissions=channel.permissions_for(guild.default_role)
-    if not (permissions.view_channel and permissions.read_message_history):
-        return False
-    return not any(overwrite.view_channel is False or overwrite.read_message_history is False
-                   for overwrite in channel.overwrites.values())
-
-
-async def collect_hall_previews(stats,guild,requester,channels,can_scan_channel):
-    by_id={c.id:c for c in channels}
-    previews={}
-    for _,mid,cid in stats.reaction_hall():
-        channel=by_id.get(cid)
-        if channel is None or not shareable_excerpt(channel,guild):
-            previews[mid]="[Korlátozott csatorna – csak link]"
-            continue
-        if not await can_scan_channel(channel,guild,requester):
-            previews[mid]="[Az üzenet már nem elérhető]"
-            continue
-        try:
-            message=await channel.fetch_message(mid)
-        except (discord.NotFound,discord.Forbidden,discord.HTTPException):
-            previews[mid]="[Az üzenet már nem elérhető]"
-            continue
-        previews[mid]=message_excerpt(message)
-    return previews
 
 # For the final card only, use the actual image attached to the original message,
 # or a still from its Discord image embed. Never resolve arbitrary text URLs.
@@ -122,7 +85,11 @@ def hall_image_urls(message, channel_id):
 
 
 async def collect_hall_entries(candidates,guild,requester,channels,can_scan_channel,excluded=()):
-    """Fill up to five places, skipping excluded and confirmed deleted messages."""
+    """Fill up to five places from the selected, readable sources.
+
+    The configured Wrapped scope already handles channel exclusions; do not
+    introduce a second role/age/overwrite filter at render time.
+    """
     by_id={c.id:c for c in channels}
     excluded=set(excluded)
     result=[]
@@ -135,9 +102,6 @@ async def collect_hall_entries(candidates,guild,requester,channels,can_scan_chan
                 continue
             channel=by_id.get(cid)
             if channel is None or not await can_scan_channel(channel,guild,requester):
-                continue
-            if not shareable_excerpt(channel,guild):
-                result.append(HallEntry(count,mid,cid,"[Korlátozott csatorna – csak link]"))
                 continue
             try:
                 message=await channel.fetch_message(mid)

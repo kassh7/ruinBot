@@ -275,6 +275,39 @@ class WrappedCogTests(unittest.IsolatedAsyncioTestCase):
             file.close()
         self.assertNotIn(guild.id,cog.jobs)
 
+    async def test_hall_card_renders_selected_channel_even_with_role_denial(self):
+        cog = Wrapped(MagicMock())
+        guild = mock_guild()
+        channel = mock_channel(10)
+        channel.name = "general"
+        guild.text_channels = [channel]
+        channel.overwrites = {MagicMock():discord.PermissionOverwrite(view_channel=False)}
+        channel.permissions_for.side_effect = lambda member: perms(member is not guild.default_role)
+        msg=message(1,2,"A real message")
+        msg.clean_content=msg.content
+        msg.reactions=[MagicMock(emoji="😂",count=84)]
+        attachment=MagicMock(id=9,filename="sample.png",content_type="image/png",
+            proxy_url="https://media.discordapp.net/attachments/10/9/sample.png",
+            url="https://cdn.discordapp.com/attachments/10/9/sample.png")
+        msg.attachments=[attachment];msg.embeds=[]
+        channel.history.side_effect=lambda **kw: iter_async([msg])
+        channel.fetch_message=AsyncMock(return_value=msg)
+        status=AsyncMock()
+        cards={}
+        async def capture(**kw):
+            for f in kw.get("attachments",[]):
+                cards[f.filename]=(Image.open(f.fp).copy(),f.description)
+        status.edit.side_effect=capture
+        with patch("utils.wrapped_hall.download_still",new=AsyncMock(
+                return_value=Image.new("RGB",(300,140),"red"))):
+            await cog.run(guild,MagicMock(),channel,status,2026,ts(2026,12,24))
+        self.assertIn("[H1]",status.edit.call_args.kwargs["content"])
+        hall,desc=cards["wrapped-03.png"]
+        self.assertIn("A real message",desc)
+        self.assertNotIn("Korlátozott csatorna",desc)
+        self.assertEqual(hall.getpixel((297,535)),(255,0,0))
+        channel.fetch_message.assert_awaited_once_with(1)
+
     async def test_permissions_change_discards_result(self):
         cog = Wrapped(MagicMock())
         guild = mock_guild()

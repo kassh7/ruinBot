@@ -11,7 +11,7 @@ from utils.wrapped import WrappedStats, Sample, MAX_HALL_CANDIDATES
 from utils.wrapped_cards import render_hall_card
 from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls
 from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
-from test_wrapped import mock_channel, mock_guild, message, ts
+from test_wrapped import mock_channel, mock_guild, message, ts, perms
 
 
 class HallStoreTests(unittest.TestCase):
@@ -79,6 +79,8 @@ class HallReviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_excludes_by_id_and_refreshes(self):
         guild=mock_guild()
         ch=mock_channel(10);ch.name="test";guild.text_channels=[ch]
+        ch.permissions_for.side_effect=lambda member: perms(member is not guild.default_role)
+        ch.overwrites={MagicMock():discord.PermissionOverwrite(view_channel=False)}
         requester=MagicMock();requester.id=9;requester.send=AsyncMock(return_value=AsyncMock())
         async def fetch(mid):
             m=message(mid,1,f"hello {mid}");m.clean_content=m.content;m.embeds=[]
@@ -87,6 +89,7 @@ class HallReviewTests(unittest.IsolatedAsyncioTestCase):
         review=HallReview(guild,requester,2026,"sample",{10:"test"},
             [(100-i,i,10) for i in range(1,9)],[ch],None,can_scan_channel,AsyncMock(return_value=True))
         first=await collect_hall_entries(review.candidates,guild,requester,[ch],can_scan_channel)
+        self.assertEqual(first[0].excerpt,"hello 1")
         with tempfile.TemporaryDirectory() as root, patch("utils.wrapped_hall_review.ROOT",Path(root)):
             await review.send(first)
             old_view=review.view
