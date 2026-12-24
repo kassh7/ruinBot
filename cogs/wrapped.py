@@ -18,7 +18,7 @@ from utils.wrapped_screenshot_review import send_screenshot_review
 from utils.wrapped_extra_cards import render_extra_cards
 from utils.wrapped_checkpoint import load_checkpoint, save_checkpoint
 from utils.wrapped_gifs import collect_gif_frames
-from utils.wrapped_hall import collect_hall_entries, shareable_excerpt
+from utils.wrapped_hall import collect_hall_entries
 from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
 from utils.wrapped_names import current_names
 from utils.wrapped_emoji import collect_asset_frames, emoji_rankings, sticker_rankings
@@ -508,13 +508,10 @@ class Wrapped(commands.Cog):
                 render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
                 gif_frames=gif_frames, hall_entries=hall_entries, asset_frames=asset_frames
             )
-            hall_sources={entry.channel_id for entry in hall_entries if not entry.excerpt.startswith("[Korlátozott csatorna")}
-            excerpt_sources=[ch for ch in channels if ch.id in hall_sources]
-            # Recheck current permissions immediately before publishing; do not use
-            # previously cached data if a channel has since become restricted.
+            # Recheck the same configured scope and bot/owner read permissions
+            # immediately before publication, and respect current Hall exclusions.
             if (not await self.scope_unchanged(guild,requester,channels,excluded,destination)
-                    or hall_exclusions!=load_hall_exclusions(guild.id,year)
-                    or any(not shareable_excerpt(fresh_channel(guild,ch),guild) for ch in excerpt_sources)):
+                    or hall_exclusions!=load_hall_exclusions(guild.id,year)):
                 await status.edit(content="A csatornajogok változtak, vagy módosultak a Hall of Fame kizárásai. Nem teszem közzé az eredményt; indítsd újra.")
                 return
             # The prior text representation doubles as accessible image descriptions;

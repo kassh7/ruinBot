@@ -5,34 +5,42 @@ import discord
 
 from cogs.wrapped import build_embed, can_scan_channel
 from utils.wrapped import Sample, WrappedStats
-from utils.wrapped_hall import collect_hall_previews, message_excerpt, shareable_excerpt
+from utils.wrapped_hall import collect_hall_entries, message_excerpt
 from utils.wrapped_names import current_names, voice_names
 from utils.wrapped_extras import VoiceStats
 from test_wrapped import mock_channel, mock_guild, message, ts, perms
 
 
 class HallAndNamesTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_shareable_hall_winners_queried(self):
+    async def test_all_selected_readable_hall_winners_queried(self):
         guild=mock_guild()
-        public,restricted=mock_channel(1),mock_channel(2)
+        public,restricted,unreadable,excluded=(mock_channel(cid) for cid in range(1,5))
         restricted.permissions_for.side_effect=lambda member: perms(member is not guild.default_role)
-        guild.text_channels=[public,restricted]
+        public.overwrites={MagicMock():discord.PermissionOverwrite(view_channel=False)}
+        unreadable.permissions_for.return_value=perms(False)
+        guild.text_channels=[public,restricted,unreadable,excluded]
         stats=WrappedStats(2026,ts(2027))
-        for mid,cid,count in [(21,1,100),(22,2,90),(23,1,80)]:
+        for mid,cid,count in [(21,1,100),(22,2,90),(23,3,80),(24,4,70)]:
             stats.add(Sample(mid,5,cid,ts(2026,1),"test",reactions=(("😂",count),)))
         winner=message(21,5,"**Hello** https://example.com/signed?secret=1 "+ "long "*200)
-        winner.clean_content=winner.content
+        winner.clean_content=winner.content;winner.embeds=[]
+        other=message(22,5,"Restricted but selected")
+        other.clean_content=other.content;other.embeds=[]
         public.fetch_message=AsyncMock(return_value=winner)
-        restricted.fetch_message=AsyncMock()
-        previews=await collect_hall_previews(stats,guild,MagicMock(),[public,restricted],can_scan_channel)
+        restricted.fetch_message=AsyncMock(return_value=other)
+        unreadable.fetch_message=AsyncMock()
+        excluded.fetch_message=AsyncMock()
+        entries=await collect_hall_entries(stats.reaction_hall(),guild,MagicMock(),
+                                           [public,restricted,unreadable],can_scan_channel)
+        previews={entry.message_id:entry.excerpt for entry in entries}
         self.assertIn("Hello [link]",previews[21])
         self.assertNotIn("secret",previews[21])
         self.assertLessEqual(len(previews[21]),350)
-        self.assertEqual(previews[22],"[Korlátozott csatorna – csak link]")
-        restricted.fetch_message.assert_not_awaited()
-        self.assertEqual(public.fetch_message.await_count,2)
-        public.overwrites={MagicMock():discord.PermissionOverwrite(view_channel=False)}
-        self.assertFalse(shareable_excerpt(public,guild))
+        self.assertEqual(previews[22],"Restricted but selected")
+        self.assertEqual(set(previews),{21,22})
+        restricted.fetch_message.assert_awaited_once_with(22)
+        unreadable.fetch_message.assert_not_awaited()
+        excluded.fetch_message.assert_not_awaited()
 
     def test_attachment_only_message_has_honest_placeholder(self):
         msg=message(21,5,"")

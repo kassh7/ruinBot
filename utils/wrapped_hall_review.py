@@ -8,7 +8,7 @@ import re
 import discord
 
 from utils.wrapped_checkpoint import atomic_json
-from utils.wrapped_hall import collect_hall_entries, shareable_excerpt
+from utils.wrapped_hall import collect_hall_entries
 from utils.wrapped_cards import render_hall_card
 
 ROOT=Path("usr/wrapped_hall_exclusions")
@@ -128,14 +128,6 @@ class HallReview:
     async def refresh(self,entries,initial=False):
         if not await self.scope_unchanged():
             raise PermissionError("Wrapped source scope changed")
-        if not initial:
-            # Exclusion is by ID; render only the refreshed Hall card, not all
-            # ten statistics. A new menu is bound to the exact new candidates.
-            source={entry.channel_id for entry in entries if entry.frame is not None
-                    or not entry.excerpt.startswith("[Korlátozott csatorna")}
-            for channel in self.channels:
-                if channel.id in source and not shareable_excerpt(channel,self.guild):
-                    raise PermissionError("Hall source restricted")
         view=HallReviewView(self,entries)
         body="**Hall of Fame – privát ellenőrzés**\n"
         body+="Válaszd ki a kihagyandó üzeneteket. A következő helyezettek automatikusan bekerülnek. A kizárás ennél az évnél megmarad, így a januári Wrapped is figyelembe veszi."
