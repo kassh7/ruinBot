@@ -28,6 +28,7 @@ UNICODE_EMOJI = re.compile(
 MONTHS = ("jan", "feb", "márc", "ápr", "máj", "jún", "júl", "aug", "szept", "okt", "nov", "dec")
 DAYS = ("H", "K", "Sze", "Cs", "P", "Szo", "V")
 MAX_PHRASE_KEYS = 100_000
+MAX_HALL_CANDIDATES = 150
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".heic")
 
 
@@ -186,15 +187,18 @@ class WrappedStats:
                 reaction_count += count
         self.reactions_received[sample.author] += reaction_count
         if reaction_count:
-            # At equal counts, prefer the earlier snowflake; retain only five.
+            # Keep a bounded reserve so an excluded winner can be replaced.
             hit = (reaction_count, -sample.id, sample.channel)
-            if len(self.hits) < 5:
+            if len(self.hits) < MAX_HALL_CANDIDATES:
                 heapq.heappush(self.hits, hit)
             elif hit > self.hits[0]:
                 heapq.heapreplace(self.hits, hit)
 
-    def reaction_hall(self):
-        return [(count, -negative_id, channel) for count, negative_id, channel in sorted(self.hits, reverse=True)]
+    def reaction_hall(self, limit=5, excluded=()):
+        """Stable top ranks; retain a bounded reserve for owner review."""
+        excluded=set(excluded)
+        return [(count,-negative_id,channel) for count,negative_id,channel in sorted(self.hits,reverse=True)
+                if -negative_id not in excluded][:limit]
 
     def replies_received(self):
         result = Counter()

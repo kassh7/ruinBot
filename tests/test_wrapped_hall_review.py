@@ -1,0 +1,116 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+from PIL import Image
+
+from cogs.wrapped import Wrapped, can_scan_channel, build_embed
+from utils.wrapped import WrappedStats, Sample, MAX_HALL_CANDIDATES
+from utils.wrapped_cards import render_hall_card
+from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls
+from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
+from test_wrapped import mock_channel, mock_guild, message, ts
+
+
+class HallStoreTests(unittest.TestCase):
+    def test_persistence_restore_and_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(change_hall_exclusions(42,2026,{1,2},root=root),{1,2})
+            self.assertEqual(load_hall_exclusions(42,2026,root),{1,2})
+            self.assertEqual(load_hall_exclusions(43,2026,root),set())
+            self.assertEqual(load_hall_exclusions(42,2027,root),set())
+            self.assertEqual(change_hall_exclusions(42,2026,{1},True,root),{2})
+            self.assertEqual(next(Path(root).glob("*")).stat().st_mode & 0o777,0o600)
+        self.assertEqual(parse_hall_ids("123, https://discord.com/channels/42/7/456",42),{123,456})
+        with self.assertRaises(ValueError):
+            parse_hall_ids("https://discord.com/channels/99/7/456",42)
+
+    def test_reserve_stable_and_exclusions_do_not_change_counts(self):
+        s=WrappedStats(2026,ts(2027))
+        for mid in range(1,201):
+            s.add(Sample(mid,1,1,ts(2026,1),"test",reactions=(("😂",1),)))
+        self.assertEqual(len(s.hits),MAX_HALL_CANDIDATES)
+        self.assertEqual([x[1] for x in s.reaction_hall(excluded={1,2})],[3,4,5,6,7])
+        self.assertEqual(s.messages,200)
+        self.assertEqual(s.reactions_received[1],200)
+
+    def test_actual_hall_image_is_rendered(self):
+        entries=[HallEntry(90,1,10,"[Kép vagy csatolmány]",Image.new("RGB",(300,140),"red")),
+                 HallEntry(80,2,10,"Message",Image.new("RGB",(160,160),"blue"))]
+        card=render_hall_card(2026,"sample",{10:"test"},[e.hit for e in entries],
+            {e.message_id:e.excerpt for e in entries},{e.message_id:e.frame for e in entries})
+        self.assertEqual(card.image.getpixel((540,535)),(255,0,0))
+        self.assertEqual(card.image.getpixel((294,820)),(0,0,255))
+
+    def test_only_attachment_metadata_and_discord_embed_media(self):
+        msg=message(7,1,"https://evil.invalid/img.png")
+        att=MagicMock()
+        att.id=9;att.filename="example.png";att.content_type="image/png"
+        att.proxy_url="https://media.discordapp.net/attachments/10/9/example.png"
+        att.url="https://cdn.discordapp.com/attachments/10/9/example.png"
+        msg.attachments=[att];msg.embeds=[]
+        self.assertEqual(hall_image_urls(msg,10),[att.proxy_url,att.url])
+        self.assertEqual(hall_image_urls(msg,11),[])
+
+
+class HallReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skip_excluded_deleted_and_promote_next(self):
+        guild=mock_guild()
+        ch=mock_channel(10);ch.name="test"
+        guild.text_channels=[ch]
+        requester=MagicMock()
+        async def fetch(mid):
+            if mid==2:
+                raise discord.NotFound(MagicMock(status=404,reason="Not Found"),"not found")
+            m=message(mid,1,"hello")
+            m.clean_content="hello";m.embeds=[]
+            return m
+        ch.fetch_message=AsyncMock(side_effect=fetch)
+        candidates=[(100-i,i,10) for i in range(1,10)]
+        entries=await collect_hall_entries(candidates,guild,requester,[ch],can_scan_channel,{1})
+        self.assertEqual([e.message_id for e in entries],[3,4,5,6,7])
+        self.assertNotIn(1,[call.args[0] for call in ch.fetch_message.await_args_list])
+        s=WrappedStats(2026,ts(2027))
+        self.assertIn("/10/3",build_embed(s,42,1,hall_entries=entries).fields[2].value)
+        self.assertNotIn("/10/1",build_embed(s,42,1,hall_entries=entries).fields[2].value)
+
+    async def test_review_excludes_by_id_and_refreshes(self):
+        guild=mock_guild()
+        ch=mock_channel(10);ch.name="test";guild.text_channels=[ch]
+        requester=MagicMock();requester.id=9;requester.send=AsyncMock(return_value=AsyncMock())
+        async def fetch(mid):
+            m=message(mid,1,f"hello {mid}");m.clean_content=m.content;m.embeds=[]
+            return m
+        ch.fetch_message=AsyncMock(side_effect=fetch)
+        review=HallReview(guild,requester,2026,"sample",{10:"test"},
+            [(100-i,i,10) for i in range(1,9)],[ch],None,can_scan_channel,AsyncMock(return_value=True))
+        first=await collect_hall_entries(review.candidates,guild,requester,[ch],can_scan_channel)
+        with tempfile.TemporaryDirectory() as root, patch("utils.wrapped_hall_review.ROOT",Path(root)):
+            await review.send(first)
+            old_view=review.view
+            interaction=MagicMock();interaction.user.id=requester.id;interaction.guild_id=None
+            interaction.response.defer=AsyncMock();interaction.followup.send=AsyncMock()
+            await review.change(interaction,{1,2},False,old_view)
+            self.assertEqual(load_hall_exclusions(42,2026),{1,2})
+            result=review.message.edit.await_args.kwargs
+            self.assertIn("/10/7",result["content"])
+            self.assertNotIn("/10/1)",result["content"])
+            self.assertEqual(len(result["attachments"]),1)
+            await review.change(interaction,{3},False,old_view)
+            self.assertEqual(load_hall_exclusions(42,2026),{1,2})
+            await review.change(interaction,{1,2},True,review.view)
+            self.assertEqual(load_hall_exclusions(42,2026),set())
+        review.view.stop()
+
+    async def test_non_owner_command_does_not_change_exclusions(self):
+        cog=Wrapped(MagicMock())
+        cog.bot.is_owner=AsyncMock(return_value=False)
+        interaction=MagicMock();interaction.guild.id=42
+        interaction.response.send_message=AsyncMock()
+        with patch("cogs.wrapped.change_hall_exclusions") as change:
+            await Wrapped.wrapped_hall_exclude.callback(cog,interaction,2026,"123")
+            change.assert_not_called()
+        self.assertTrue(cog.wrapped_hall_exclude.guild_only)
+        self.assertEqual(cog.wrapped_hall_exclude.default_permissions.value,0)

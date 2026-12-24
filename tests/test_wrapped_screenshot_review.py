@@ -6,7 +6,7 @@ import discord
 from PIL import Image, ImageDraw
 
 from utils.wrapped_screenshot_review import (
-    Candidate, ScreenshotReview, allowed_attachment_url, parse_crop, parse_slots,
+    Candidate, ScreenshotReview, allowed_attachment_url, parse_crop,
     safe_preview, screenshot_bundle, send_screenshot_review,
 )
 from test_wrapped import mock_channel, mock_guild, mock_thread, message, ts
@@ -39,7 +39,6 @@ class TestScreenshotReview(unittest.TestCase):
         with Image.open(BytesIO(full.shown())) as image:
             self.assertEqual(image.size,(400,400))
             self.assertEqual(image.getpixel((1,1)),(0,0,255))
-        self.assertEqual(parse_slots("1,3",4),[3,1])
         for invalid in ("100,0,0,100","0,0,101,100","1,2,3","garbage"):
             with self.assertRaises(ValueError):
                 parse_crop(invalid)
@@ -75,31 +74,84 @@ class TestScreenshotButtons(unittest.IsolatedAsyncioTestCase):
             self.msg_by_id[mid]=item
         self.thread.fetch_message=AsyncMock(side_effect=lambda mid:self.msg_by_id[mid])
 
-    async def test_preview_and_approval_private(self):
+    def interaction(self):
+        interaction=MagicMock()
+        interaction.user.id=42
+        interaction.guild_id=None
+        interaction.response.defer=AsyncMock()
+        interaction.response.send_message=AsyncMock()
+        return interaction
+
+    async def test_each_preview_has_two_decisions_and_replacement(self):
+        self.requester.send.side_effect=[AsyncMock() for _ in range(5)]
         with patch("utils.wrapped_screenshot_review.load_config",return_value=self.config),patch(
                 "utils.wrapped_screenshot_review.download_screenshot",new=AsyncMock(return_value=test_image())) as fetch:
             review=await send_screenshot_review(self.guild,self.requester,self.config,ts(2027,1,1),
                                                 [(mid,mid) for mid in self.msg_by_id],self.resolve)
-            self.assertEqual(len(review.candidates),4)
+            self.assertEqual(len(review.votes),4)
             self.assertEqual(fetch.await_count,4)
-            self.assertEqual(len(self.requester.send.call_args.kwargs["files"]),5)
-            self.assertIn("előnézete",self.requester.send.call_args.args[0])
-            self.assertFalse(review.approve.disabled)
-            rejected=review.candidates.pop(0).message_id
-            await review.replenish()
-            self.assertEqual(len(review.candidates),4)
-            self.assertNotIn(rejected,[c.message_id for c in review.candidates])
-            await review.refresh()
-            interaction=MagicMock()
-            interaction.user.id=42
-            interaction.guild_id=None
-            interaction.response.defer=AsyncMock()
-            self.assertTrue(await review.interaction_check(interaction))
-            await review.approve.callback(interaction)
+            self.assertEqual(self.requester.send.await_count,4)
+            for i,call in enumerate(self.requester.send.call_args_list,1):
+                self.assertEqual(len(call.kwargs["files"]),1)
+                self.assertIn(f"{i}/4",call.args[0])
+                self.assertIsNone(call.kwargs["view"].decision)
+            rejected=review.votes[0]
+            accepted_ids={v.candidate.message_id for v in review.votes}
+            await rejected.deny.callback(self.interaction())
+            replacement=review.votes[0]
+            self.assertIsNot(replacement,rejected)
+            self.assertNotEqual(replacement.accept.custom_id,rejected.accept.custom_id)
+            self.assertNotIn(replacement.candidate.message_id,accepted_ids)
+            self.assertFalse(review.is_finished())
+            self.assertEqual(fetch.await_count,5)
+            self.assertIsNone(replacement.decision)
+            self.assertEqual(rejected.candidate.image,b"")
+            self.assertEqual(len(replacement.message.edit.call_args.kwargs["attachments"]),1)
+            self.assertEqual(self.requester.send.await_count,4)
+            # Old queued callbacks must not accept the replacement.
+            await rejected.accept.callback(self.interaction())
+            self.assertIsNone(replacement.decision)
+            # Changing the crop never counts as accepting a screenshot.
+            replacement.candidate.crop=parse_crop("50,0,100,100")
+            await replacement.refresh()
+            self.assertEqual(len(replacement.message.edit.call_args.kwargs["attachments"]),2)
+            for vote in review.votes[:-1]:
+                await vote.accept.callback(self.interaction())
+                self.assertFalse(review.is_finished())
+                self.assertEqual(self.requester.send.await_count,4)
+            with patch("utils.wrapped_screenshot_review.screenshot_bundle",wraps=screenshot_bundle) as bundle:
+                await review.votes[-1].accept.callback(self.interaction())
+                chosen=bundle.call_args.args[2]
+                self.assertEqual(len(chosen),4)
+                self.assertNotIn(rejected.candidate.message_id,[c.message_id for c in chosen])
             self.assertTrue(review.is_finished())
             self.assertEqual(len(review.candidates),0)
-            self.assertEqual(len(review.message.edit.call_args.kwargs["attachments"]),1)
-            self.assertIsNone(review.message.edit.call_args.kwargs["view"])
+            self.assertEqual(self.requester.send.await_count,5)
+            self.assertIn("4/4",self.requester.send.call_args.args[0])
+            self.assertIn("file",self.requester.send.call_args.kwargs)
+
+    async def test_deny_exhausted_pool_keeps_only_accepted(self):
+        with patch("utils.wrapped_screenshot_review.load_config",return_value=self.config),patch(
+                "utils.wrapped_screenshot_review.download_screenshot",new=AsyncMock(return_value=test_image())):
+            review=await send_screenshot_review(self.guild,self.requester,self.config,ts(2027,1,1),
+                                                [(1,5),(2,3)],self.resolve)
+            first,second=review.votes
+            await first.deny.callback(self.interaction())
+            self.assertIs(first.decision,False)
+            self.assertFalse(review.is_finished())
+            await second.accept.callback(self.interaction())
+            self.assertTrue(review.is_finished())
+            self.assertIn("1/2",self.requester.send.call_args.args[0])
+
+    async def test_all_denied_never_sends_card(self):
+        with patch("utils.wrapped_screenshot_review.load_config",return_value=self.config),patch(
+                "utils.wrapped_screenshot_review.download_screenshot",new=AsyncMock(return_value=test_image())):
+            review=await send_screenshot_review(self.guild,self.requester,self.config,ts(2027,1,1),
+                                                [(1,5)],self.resolve)
+            await review.votes[0].deny.callback(self.interaction())
+            self.assertTrue(review.is_finished())
+            self.assertNotIn("file",self.requester.send.call_args.kwargs)
+            self.assertIn("Minden kép elutasítva",self.requester.send.call_args.args[0])
 
     async def test_wrong_owner_and_guild_rejected(self):
         review=ScreenshotReview(self.guild,self.requester,self.config,ts(2027,1,1),[],self.resolve)

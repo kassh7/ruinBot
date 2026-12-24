@@ -220,16 +220,58 @@ class Card:
         return result
 
 
-def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None, hall_previews=None, asset_frames=None):
-    """IDs resolved on the event loop; rendering itself is CPU-only."""
-    year=stats.year
+def wrapped_scope_label(stats,channel_count,checkpoint_cutoff=None,sample=False):
     scope=f"{channel_count} csatorna/szál • budapesti idő szerint"
-    if stats.end < datetime(year+1,1,1,tzinfo=BUDAPEST):
+    if stats.end < datetime(stats.year+1,1,1,tzinfo=BUDAPEST):
         scope+=f" • {stats.end:%m.%d. %H:%M}-ig"
     if checkpoint_cutoff is not None:
         scope+=f" • előre összesítve: {checkpoint_cutoff:%m.%d. %H:%M}-ig"
     if sample:
         scope="MINTAADATOK • "+scope
+    return scope
+
+
+def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=None):
+    """Five photo-friendly tiles: the winner spans the full width."""
+    c=Card(3,"Hall of Fame",year,scope)
+    c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
+    if not hits:
+        c.text(60,360,"Nincs adat.",38,True,MUTED)
+    for i,(n,mid,cid) in enumerate(hits):
+        if i==0:
+            x,y,w,h=56,350,968,302
+        else:
+            x,y,w,h=56+(i-1)%2*492,666+(i-1)//2*280,476,266
+        c.box(x,y,w,h)
+        c.text(x+16,y+11,f"H{i+1} · #{channels.get(cid,f'csatorna {cid}')}",28,True,INK,w-32)
+        c.text(x+16,y+48,f"{num(n)} reakció",25,True,c.accent,w-32)
+        # Keep the entire image visible; no automatic cropping.
+        frame=frames.get(mid)
+        preview=previews.get(mid,"[Nincs előnézet]")
+        if frame is not None:
+            has_text=bool(preview and not preview.startswith("["))
+            if i==0:
+                img_w=450 if has_text else w-32
+                frame=ImageOps.contain(frame,(img_w,205),Image.Resampling.LANCZOS)
+                c.image.paste(frame,(x+16+(img_w-frame.width)//2,y+84+(205-frame.height)//2))
+                if has_text:
+                    c.excerpt(x+490,y+91,preview,width=450,lines=6,size=24)
+            else:
+                img_w,img_h=w-32,148 if has_text else 170
+                frame=ImageOps.contain(frame,(img_w,img_h),Image.Resampling.LANCZOS)
+                c.image.paste(frame,(x+16+(img_w-frame.width)//2,y+82+(img_h-frame.height)//2))
+                if has_text:
+                    c.excerpt(x+16,y+235,preview,width=w-32,lines=1,size=19)
+        else:
+            c.excerpt(x+16,y+91,preview,width=w-32,lines=6 if i==0 else 5,size=27 if i==0 else 23)
+    c.text(56,1220,"H1–H5: eredeti üzenetek • reakciószám: beolvasáskori állapot",20,False,MUTED)
+    return c
+
+
+def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None, hall_previews=None, asset_frames=None, hall_entries=None):
+    """IDs resolved on the event loop; rendering itself is CPU-only."""
+    year=stats.year
+    scope=wrapped_scope_label(stats,channel_count,checkpoint_cutoff,sample)
     channel=lambda cid: "#"+channels.get(cid,f"csatorna {cid}")
     author=lambda uid: "@"+authors.get(uid,f"tag {uid}")
     cards=[]
@@ -292,22 +334,10 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
         c.text(58+(i%3)*326,1045+(i//3)*53,f"{word}  +{increase:.0f}",29,True,INK,312)
     if not stats.trends(): c.text(60,1048,"Nincs elég összehasonlítható adat.",30,False,MUTED)
 
-    c=new("Hall of Fame")
-    c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
-    hits=stats.reaction_hall()
-    if not hits:
-        c.text(60,360,"Nincs adat.",38,True,MUTED)
-    for i,(n,mid,cid) in enumerate(hits,1):
-        y=360+(i-1)*154
-        c.box(56,y,968,142)
-        c.text(78,y+7,f"H{i}  ·  {channel(cid)}",31,True,INK,588)
-        c.text(680,y+7,f"{num(n)} reakció",31,True,c.accent,320)
-        c.d.rounded_rectangle((80,y+49,1000,y+57),4,fill="#28435B")
-        c.d.rounded_rectangle((80,y+49,80+max(2,round(920*n/hits[0][0])),y+57),4,fill=c.accent)
-        preview=(hall_previews or {}).get(mid,"[Nincs előnézet]")
-        c.excerpt(78,y+65,preview)
-    c.text(56,1155,"H1–H5: az üzenetek linkjeit a képek alatt találod.",26,False,MUTED)
-    c.text(56,1190,"A reakciók száma az eredeti beolvasás idején." if checkpoint_cutoff else "A reakciók száma a lekéréskor.",25,False,MUTED)
+    hits=stats.reaction_hall() if hall_entries is None else [entry.hit for entry in hall_entries]
+    previews=(hall_previews or {}) if hall_entries is None else {entry.message_id:entry.excerpt for entry in hall_entries}
+    frames={} if hall_entries is None else {entry.message_id:entry.frame for entry in hall_entries}
+    cards.append(render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff))
 
     c=new("A legkaotikusabb nap")
     busy=stats.busiest_day()
