@@ -330,7 +330,18 @@ def render_hall_pages(year,scope,channels,entries,start_page=3,total=None):
             reaction_w=250 if spotlight else 152
             c.text(x+18,y+12,f"H{rank} · #{label}",29 if spotlight else 24,True,INK,w-reaction_w-48)
             c.text(x+w-reaction_w-25,y+13,f"{num(entry.count)} reakció",26 if spotlight else 22,True,c.accent,reaction_w)
-            c.text(x+18,y+49,entry.author_name,22 if spotlight else 21,False,MUTED,w-36)
+            # Actual top five per-message reactions, without individual counts.
+            # Unavailable emoji assets are skipped rather than substituting a
+            # different custom emoji which happened to have the same name.
+            icons=[frame for _,frame in entry.reaction_icons[:5] if frame is not None]
+            name_w=w-reaction_w-48 if icons else w-36
+            c.text(x+18,y+49,entry.author_name,22 if spotlight else 21,False,MUTED,name_w)
+            icon_size=24 if spotlight else 21
+            icon_x=x+w-reaction_w-25
+            for j,frame in enumerate(icons):
+                thumb=ImageOps.contain(frame.convert("RGBA"),(icon_size,icon_size),Image.Resampling.LANCZOS)
+                c.image.paste(thumb,(icon_x+j*(icon_size+5)+(icon_size-thumb.width)//2,
+                    y+47+(icon_size-thumb.height)//2),thumb)
             text_w=w-36
             if entry.frame is not None:
                 has_text=bool(entry.excerpt and not entry.excerpt.startswith("["))

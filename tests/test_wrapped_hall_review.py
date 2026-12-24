@@ -10,7 +10,7 @@ from PIL import Image, ImageChops
 from cogs.wrapped import Wrapped, can_scan_channel, build_embed
 from utils.wrapped import WrappedStats, Sample, MAX_HALL_CANDIDATES
 from utils.wrapped_cards import render_hall_card, render_hall_pages, hall_page_groups, render_cards, Card, centered_excerpt
-from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls
+from utils.wrapped_hall import HallEntry, collect_hall_entries, hall_image_urls, top_reaction_tokens, hall_reaction_icons
 from utils.wrapped_gifs import first_still
 from utils.wrapped_hall_review import HallReview, change_hall_exclusions, load_hall_exclusions, parse_hall_ids
 from test_wrapped import mock_channel, mock_guild, message, ts, perms
@@ -91,6 +91,20 @@ class HallStoreTests(unittest.TestCase):
             self.assertAlmostEqual((x1+x2)/2,294,delta=4)
             self.assertAlmostEqual((y1+y2)/2,596,delta=5)
 
+    def test_hall_emoji_row_uses_actual_frames_below_total(self):
+        colors=["red","lime","blue","yellow","magenta"]
+        icons=tuple((str(i),Image.new("RGBA",(64,64),color)) for i,color in enumerate(colors))
+        entry=HallEntry(90,1,10,"actual message",None,"Alice",icons)
+        other=HallEntry(80,2,10,"second",None,"Bob",icons)
+        pages=render_hall_pages(2026,"sample",{10:"general"},[entry,other])
+        # Each 21px icon starts below the 2nd-place reaction count, not over
+        # the name or centered message. All five are actual RGBA frames.
+        icon_x=56+476-152-25
+        for i,color in enumerate(colors):
+            self.assertEqual(pages[1].image.getpixel((icon_x+i*26+10,407)),
+                             Image.new("RGB",(1,1),color).getpixel((0,0)))
+        self.assertEqual(pages[0].image.getpixel((56+968-250-25+12,409)),(255,0,0))
+
     def test_higher_resolution_hall_decode_preserves_more_detail_than_gif_thumbnail(self):
         data=BytesIO()
         Image.new("RGB",(1200,1500),"red").save(data,"PNG")
@@ -109,6 +123,30 @@ class HallStoreTests(unittest.TestCase):
 
 
 class HallReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_top_five_reactions_preserve_same_named_custom_ids(self):
+        msg=message(7,1)
+        msg.reactions=[MagicMock(emoji=token,count=count) for token,count in (
+            ("😂",10),("<:kekw:123>",8),("<:kekw~2:124>",7),("😭",6),
+            ("❤️",5),("🔥",4),("👍",3))]
+        self.assertEqual(top_reaction_tokens(msg),("😂","<:kekw:123>","<:kekw~2:124>","😭","❤️"))
+        img=Image.new("RGBA",(32,32),"red")
+        cache={}
+        session=MagicMock()
+        with patch("utils.wrapped_hall.download_asset",new=AsyncMock(return_value=img)) as download,patch(
+                "utils.wrapped_hall.unicode_still",return_value=img) as unicode:
+            icons=await hall_reaction_icons(msg,session,cache)
+            self.assertEqual([token for token,_ in icons],list(top_reaction_tokens(msg)))
+            self.assertEqual(download.await_count,2)
+            self.assertEqual({call.args[1] for call in download.await_args_list},
+                             {"https://cdn.discordapp.com/emojis/123.png?size=128",
+                              "https://cdn.discordapp.com/emojis/124.png?size=128"})
+            self.assertEqual(unicode.call_count,3)
+            # If a second winner has the same reaction, reuse the exact same
+            # asset; don't refetch or group by display name.
+            await hall_reaction_icons(msg,session,cache)
+            self.assertEqual(download.await_count,2)
+            self.assertEqual(unicode.call_count,3)
+
     async def test_skip_excluded_deleted_and_promote_next(self):
         guild=mock_guild()
         ch=mock_channel(10);ch.name="test"

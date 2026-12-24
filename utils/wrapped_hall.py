@@ -33,12 +33,15 @@ def message_excerpt(message):
 # or a still from its Discord image embed. Never resolve arbitrary text URLs.
 import asyncio
 from dataclasses import dataclass
+from collections import Counter
 from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image
 
 from utils.wrapped_gifs import allowed_media_url, download_still
+from utils.wrapped_emoji import custom_url, download_asset, unicode_still
+from utils.wrapped import CUSTOM_EMOJI, ranked
 
 @dataclass
 class HallEntry:
@@ -48,6 +51,7 @@ class HallEntry:
     excerpt: str
     frame: Image.Image | None = None
     author_name: str = "Ismeretlen szerző"
+    reaction_icons: tuple[tuple[str, Image.Image | None], ...] = ()
 
     @property
     def hit(self):
@@ -85,6 +89,31 @@ def hall_image_urls(message, channel_id):
     return urls[:4]
 
 
+def top_reaction_tokens(message,limit=5):
+    """Use the precise Discord emoji identities on this message, not grouped names."""
+    counts=Counter()
+    for reaction in message.reactions:
+        if type(reaction.count) is not int or reaction.count<=0:
+            continue
+        token=str(reaction.emoji)
+        if token:
+            counts[token]+=reaction.count
+    return tuple(token for token,_ in ranked(counts,limit))
+
+
+async def hall_reaction_icons(message,session,cache):
+    tokens=top_reaction_tokens(message)
+    async def resolve(token):
+        if token not in cache:
+            if CUSTOM_EMOJI.fullmatch(token):
+                frame=await download_asset(session,custom_url(token))
+            else:
+                frame=await asyncio.to_thread(unicode_still,token)
+            cache[token]=frame
+        return token,cache[token]
+    return tuple(await asyncio.gather(*(resolve(token) for token in tokens)))
+
+
 async def collect_hall_entries(candidates,guild,requester,channels,can_scan_channel,excluded=()):
     """Fill up to five places from the selected, readable sources.
 
@@ -94,6 +123,7 @@ async def collect_hall_entries(candidates,guild,requester,channels,can_scan_chan
     by_id={c.id:c for c in channels}
     excluded=set(excluded)
     result=[]
+    reaction_cache={}
     timeout=aiohttp.ClientTimeout(total=5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         for count,mid,cid in candidates:
@@ -126,5 +156,6 @@ async def collect_hall_entries(candidates,guild,requester,channels,can_scan_chan
             author_name=next((value for value in (getattr(message.author,"display_name",None),
                                 getattr(message.author,"name",None)) if isinstance(value,str) and value.strip()),
                              "Ismeretlen szerző")
-            result.append(HallEntry(count,mid,cid,preview,frame,author_name))
+            icons=await hall_reaction_icons(message,session,reaction_cache)
+            result.append(HallEntry(count,mid,cid,preview,frame,author_name,icons))
     return result
