@@ -13,8 +13,6 @@
     "1": ["game-a.jpg"],
     "2": ["game-b.jpg", "game-c.jpg"]
   },
-  "evergreen": "Long-running favorite",
-  "honorable_mention": "Optional honorable mention",
   "screenshot_title": "Hall of Shame",
   "trip": {
     "title": "Community trip",

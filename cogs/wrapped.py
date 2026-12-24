@@ -15,6 +15,7 @@ from utils.wrapped_extras import load_config, excluded_ids, approved_ids
 from utils.wrapped_extra_scan import scan_extras
 from utils.wrapped_extra_cards import render_extra_cards
 from utils.wrapped_checkpoint import load_checkpoint, save_checkpoint
+from utils.wrapped_gifs import collect_gif_frames
 from utils.wordcloud import BUDAPEST
 
 log = logging.getLogger(__name__)
@@ -124,8 +125,8 @@ def build_embed(stats, guild_id, channel_count):
     embed = discord.Embed(
         title=f"🎉 Szerver Wrapped {year}",
         description=(f"Nyilvános, mindenki számára olvasható csatornák és szálak • "
-                     f"{channel_count} előzmény • Budapest-i idő{comparison_end}\n"
-                     "Botüzenetek nélkül; a jelenleg elérhető előzmény alapján."),
+                     f"{channel_count} előzmény • budapesti idő szerint{comparison_end}\n"
+                     "A jelenleg elérhető üzenetek alapján, a botok nélkül."),
         colour=0xE848D6,
     )
     def field(name, value):
@@ -133,14 +134,14 @@ def build_embed(stats, guild_id, channel_count):
 
     field("1 • Az év számokban",
           f"**{_num(stats.messages)}** üzenet • **{_num(stats.total_words)}** szó\n"
-          f"**{_num(len(stats.authors))}** aktív tag • **{_num(stats.images)}** képcsatolmány • "
+          f"**{_num(len(stats.authors))}** aktív tag • **{_num(stats.images)}** feltöltött kép • "
           f"**{_num(stats.links)}** link")
 
     words = ", ".join(f"{_safe(word)} ({_num(n)})" for word, n in ranked(stats.words))
     trends = ", ".join(f"{_safe(word)} (+{increase:.0f}/10k)" for word, increase, _ in stats.trends())
     field("2 • Szerver szókincse",
           f"Leggyakoribb: {words or 'nincs adat'}\n"
-          f"Feltörekvő szavak {year-1}-hez képest: {trends or 'nincs elég adat'}")
+          f"A tavalyinál gyakoribb szavak {year-1}-hez képest: {trends or 'nincs elég adat'}")
 
     field("3 • Hall of Fame",
           _lines([f"{i}. [Üzenet]({jump(guild_id, channel, msg)}) • {_num(n)} reakció"
@@ -182,7 +183,7 @@ def build_embed(stats, guild_id, channel_count):
     phrase_line = "Visszatérő kifejezések: " + (phrases or "–")
     if stats.phrases_truncated:
         phrase_line += " (korlátozott, memóriahatár)"
-    field("8 • Havi megszállottságok (kulcsszavak)",
+    field("8 • Hónapról hónapra (kulcsszavak)",
           phrase_line + "\n" + _lines([line[:62] for line in month_terms]))
 
     posters = _lines([f"{user(uid)} • {_num(n)} üzenet" for uid,n in ranked(stats.authors,3)])
@@ -190,11 +191,11 @@ def build_embed(stats, guild_id, channel_count):
     avg = ranked(average, 1)
     reacted = ranked({uid: n for uid,n in stats.reactions_received.items() if n}, 1)
     replies = ranked(stats.replies_received(), 1)
-    field("9 • A yap-ranglista",
+    field("9 • A szerver szószátyárai",
           f"Legtöbb üzenet:\n{posters}\n"
-          f"Leghosszabb átlag (min. 10 üzenet): {user(avg[0][0])+' • '+format(avg[0][1],'.1f')+' szó' if avg else '–'}\n"
-          f"Legtöbb reakciót kapta: {user(reacted[0][0])+' • '+_num(reacted[0][1]) if reacted else '–'}\n"
-          f"Legtöbb közvetlen választ kapta: {user(replies[0][0])+' • '+_num(replies[0][1]) if replies else '–'}")
+          f"Leghosszabb üzenetek átlagosan (min. 10 üzenet): {user(avg[0][0])+' • '+format(avg[0][1],'.1f')+' szó' if avg else '–'}\n"
+          f"Aki a legtöbb reakciót kapta: {user(reacted[0][0])+' • '+_num(reacted[0][1]) if reacted else '–'}\n"
+          f"Aki a legtöbb választ kapta: {user(replies[0][0])+' • '+_num(replies[0][1]) if replies else '–'}")
 
     rows = [f"{MONTHS[m-1]}: {_num(stats.month_messages[m])} üzenet / {len(stats.month_members[m])} tag"
             f" (tavaly {_num(stats.previous_month_messages[m])})"
@@ -205,7 +206,7 @@ def build_embed(stats, guild_id, channel_count):
           f"Változás{' (eddigi év / tavaly egész év)' if incomplete_year else ''}: "
           f"{change(stats.messages,stats.previous_messages)} üzenet, "
           f"{change(len(stats.authors),len(stats.previous_authors))} aktív tag\n"
-          f"Csúcshónap: {MONTHS[peak_month[0][0]-1] if peak_month else '–'}\n" + "\n".join(rows))
+          f"A legpörgősebb hónap: {MONTHS[peak_month[0][0]-1] if peak_month else '–'}\n" + "\n".join(rows))
     embed.set_footer(text="A reakciók a lekéréskor látható darabszámok. A törölt üzenetek kimaradnak. "
                           "A téma- és emoji-statisztika közelítő.")
     return embed
@@ -350,7 +351,7 @@ class Wrapped(commands.Cog):
             except discord.HTTPException:
                 log.info("Wrapped folyamatjelző nem frissíthető")
 
-    async def run(self, guild, requester, destination, status, year, now, fresh_scan=False):
+    async def run(self, guild, requester, destination, status, year, now, fresh_scan=False, private=False, keep_job=False):
         progress = {"total": None, "done": 0, "messages": 0}
         progress_task = asyncio.create_task(self.progress_loop(status, progress))
         try:
@@ -360,7 +361,7 @@ class Wrapped(commands.Cog):
             if not channels or not stats.messages:
                 await status.edit(content="Nincs üzenet a megadott évben az olvasható nyilvános csatornákon.")
                 return
-            await status.edit(content="📊 Beolvasva, rajzolom az összefoglalót…")
+            await status.edit(content="📊 Beolvasva, előkészítem a GIF-eket és az infografikákat…")
             # Resolve current names on the event loop; do not make network requests or
             # fetch avatars. Departed members fall back to their IDs.
             channel_names = {}
@@ -373,8 +374,10 @@ class Wrapped(commands.Cog):
                 member = guild.get_member(uid)
                 if member is not None and isinstance(member.display_name, str):
                     author_names[uid] = member.display_name
+            gif_frames=await collect_gif_frames(stats,guild,requester,channels,public_channel)
             cards = await asyncio.to_thread(
-                render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff
+                render_cards, stats, guild.id, len(channels), channel_names, author_names, cutoff,
+                gif_frames=gif_frames
             )
             # Recheck current permissions immediately before publishing; do not use
             # previously cached data if a channel has since become restricted.
@@ -382,7 +385,7 @@ class Wrapped(commands.Cog):
                 if isinstance(channel, discord.Thread):
                     return guild.get_thread(channel.id) or channel
                 return guild.get_channel(channel.id)
-            if (not fresh(destination) or not public_channel(fresh(destination),guild,requester)
+            if ((not private and (not fresh(destination) or not public_channel(fresh(destination),guild,requester)))
                     or not self.scope_unchanged(guild,requester,channels,excluded)):
                 await status.edit(content="A csatornajogok változtak. Nem teszem közzé az eredményt; indítsd újra.")
                 return
@@ -408,7 +411,7 @@ class Wrapped(commands.Cog):
             for i, (key, n) in enumerate([(k,n) for k,n in ranked(stats.gifs,3) if n>1], 1):
                 mid, cid = stats.gif_example[key]
                 links.append(f"[G{i}]({jump(guild.id, cid, mid)})")
-            content = f"**Szerver Wrapped {year}**"
+            content = f"**Szerver Wrapped {year}**" + (" (privát előnézet)" if private else "")
             if links:
                 content += "\nUgrólinkek: " + " · ".join(links)
             if cutoff is not None:
@@ -419,6 +422,7 @@ class Wrapped(commands.Cog):
             finally:
                 for attachment in attachments:
                     attachment.close()
+            return stats,channels,excluded
         except asyncio.CancelledError:
             try:
                 await status.edit(content="A Wrapped beolvasása megszakadt. Nem készült részleges eredmény.")
@@ -435,7 +439,8 @@ class Wrapped(commands.Cog):
         finally:
             progress_task.cancel()
             await asyncio.gather(progress_task, return_exceptions=True)
-            self.jobs.pop(guild.id, None)
+            if not keep_job:
+                self.jobs.pop(guild.id, None)
 
     @app_commands.command(name="wrapped", description="Szerver Wrapped: éves statisztika a nyilvános csatornákból.")
     @app_commands.guild_only()
@@ -476,10 +481,12 @@ class Wrapped(commands.Cog):
             return
         await interaction.edit_original_response(content=f"Elindult a Wrapped: {status.jump_url}")
 
-    async def run_extras(self, guild, requester, status, config, now, approved, fresh=False):
+    async def run_extras(self, guild, requester, status, config, now, approved, fresh=False,
+                         precomputed_chat=None, precomputed_channels=None):
         try:
             voice,creators,chat_days,names,members,screenshots,shortlist,cutoff = await scan_extras(
-                guild,requester,config,now,approved,discover_channels,public_channel,status,fresh=fresh)
+                guild,requester,config,now,approved,discover_channels,public_channel,status,fresh=fresh,
+                precomputed_chat=precomputed_chat,precomputed_channels=precomputed_channels)
             # All optional cards are delivered to the verified bot owner's DM;
             # never into the invoking guild or a different channel.
             await status.edit(content="📊 Privát Wrapped: rajzolom a kártyákat…")
@@ -520,6 +527,65 @@ class Wrapped(commands.Cog):
             await status.edit(content="A privát Wrapped nem készült el. Ellenőrizd a csatorna-ID-ket, jogokat és a jóváhagyott üzenet-ID-ket.")
         finally:
             self.jobs.pop(guild.id,None)
+
+    async def run_dry_run(self,guild,requester,status,year,now,config,approved,fresh):
+        """One reserved job, only ordinary bot DMs, never posts to the guild."""
+        try:
+            result=await self.run(guild,requester,None,status,year,now,fresh,private=True,keep_job=True)
+            if result is None or config is None:
+                return
+            stats,channels,excluded=result
+            extra_status=await requester.send("📊 Privát Wrapped: bónuszkártyák készülnek…",allowed_mentions=NO_MENTIONS)
+            # Reuse the already computed public chat activity in the trip card.
+            same_scope=excluded_ids(config)==excluded
+            await self.run_extras(guild,requester,extra_status,config,now,approved,fresh,
+                                  precomputed_chat=stats.days if same_scope else None,
+                                  precomputed_channels=channels if same_scope else None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Privát Wrapped előnézet sikertelen: %s",type(exc).__name__)
+        finally:
+            self.jobs.pop(guild.id,None)
+
+    @app_commands.command(name="wrapped_dry_run", description="Teljes Wrapped előnézet DM-ben, szerverre posztolás nélkül.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    @app_commands.describe(ev="Év (üresen az aktuális).", ujra="Teljes előzmény, gyorsítótár nélkül.",
+                           jovahagyott="Kézzel ellenőrzött screenshot üzenet-ID-k, vesszővel elválasztva.")
+    async def wrapped_dry_run(self,interaction: discord.Interaction,ev: int | None=None,
+                              ujra: bool=False,jovahagyott: str | None=None):
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message("Ezt csak a bot tulajdonosa használhatja.",ephemeral=True)
+            return
+        now=datetime.now(timezone.utc)
+        year=ev if ev is not None else now.astimezone(BUDAPEST).year
+        if not 2016<=year<=now.astimezone(BUDAPEST).year:
+            await interaction.response.send_message("Érvénytelen év.",ephemeral=True)
+            return
+        try:
+            config=load_config()
+            config=config if config and config["year"]==year else None
+            approved=approved_ids(jovahagyott)
+            if approved and (not config or not config.get("screenshot_thread")):
+                raise ValueError("No matching screenshot config")
+        except (ValueError,TypeError,KeyError,OSError):
+            await interaction.response.send_message("Hibás Wrapped konfiguráció vagy üzenet-ID.",ephemeral=True)
+            return
+        guild=interaction.guild
+        if guild.id in self.jobs:
+            await interaction.response.send_message("Már készül egy Wrapped ezen a szerveren.",ephemeral=True)
+            return
+        self.jobs[guild.id]=None
+        try:
+            await interaction.response.defer(ephemeral=True)
+            status=await interaction.user.send(f"📊 {year} Wrapped előnézete készül… (Csak neked.)",allowed_mentions=NO_MENTIONS)
+            self.jobs[guild.id]=asyncio.create_task(self.run_dry_run(guild,interaction.user,status,year,now,config,approved,ujra))
+        except Exception:
+            self.jobs.pop(guild.id,None)
+            await interaction.edit_original_response(content="Nem tudtam DM-et küldeni. Engedélyezd a privát üzeneteket.")
+            return
+        await interaction.edit_original_response(content="Elindult. A teljes előnézetet DM-ben kapod meg, a szerverre nem posztolok.")
 
     @app_commands.command(name="wrapped_extras", description="Privát bónusz infografikák a konfigurált forrásokból.")
     @app_commands.guild_only()

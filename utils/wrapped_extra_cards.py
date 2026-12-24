@@ -20,6 +20,8 @@ def decode_screenshot(data):
 
 
 ART_ROOT=Path("usr/wrapped_game_art")
+FULL_MONTHS=("január","február","március","április","május","június",
+             "július","augusztus","szeptember","október","november","december")
 
 
 def load_game_art(name, size, root=None):
@@ -40,7 +42,7 @@ def load_game_art(name, size, root=None):
 
 
 def game_tile(c,x,y,month,titles,art_names,root=None):
-    w,h=476,114
+    w,h=476,145
     tile=Image.new("RGB",(w,h),"#0B1E31")
     titles=titles or ["–"]
     parts=len(titles)
@@ -62,64 +64,54 @@ def game_tile(c,x,y,month,titles,art_names,root=None):
     mask=Image.new("L",(w,h),0)
     ImageDraw.Draw(mask).rounded_rectangle((0,0,w-1,h-1),20,fill=255)
     c.image.paste(tile,(x,y),mask)
-    c.d.rounded_rectangle((x+10,y+8,x+108,y+35),12,fill="#0B1E31")
-    c.text(x+20,y+9,month.upper(),19,True,c.accent,80)
+    c.d.rounded_rectangle((x+10,y+8,x+160,y+38),12,fill="#0B1E31")
+    c.text(x+20,y+9,month.upper(),21,True,c.accent,140)
     for i,title in enumerate(titles):
         left=round(i*w/parts)
-        c.text(x+left+13,y+75,title,29 if parts==1 else 25,True,INK,round(w/parts)-26)
+        c.text(x+left+13,y+104,title,29 if parts==1 else 25,True,INK,round(w/parts)-26)
 
 
-def render_extra_cards(config, now, voice, creators, chat_days, names, members, screenshots, cutoff=None):
+def render_extra_cards(config, now, voice, creators, chat_days, names, members, screenshots, cutoff=None, sample=False):
     """Return filename / PNG / alt bundles; no external data/services."""
     year=config["year"]
     results=[]
     specs=[]
     if config.get("games"):
-        specs.append(("games","A hónap játékai"))
+        specs.append(("games","Az év játékai"))
     if voice is not None:
-        specs += [("voice-channels","A hangcsatornák legendái"),("voice-members","A voice törzsvendégei")]
+        specs += [("voice-channels","A legpörgősebb hangcsatornák"),("voice-members","A hangcsatornák törzsvendégei")]
     if config.get("trip"):
         specs.append(("trip",config["trip"].get("title","A nagy utazás")))
     if creators is not None:
-        specs.append(("sources","Az év forrásai"))
+        specs.append(("sources","A legnépszerűbb alkotók"))
     if screenshots:
         specs.append(("screenshots",config.get("screenshot_title","Hall of Shame")))
     for number,(key,title) in enumerate(specs,1):
-        traffic="Tulajdonosi előnézet • Budapest • " + now.astimezone(BUDAPEST).strftime("%Y.%m.%d.")
+        traffic=("MINTAADATOK" if sample else "") if key=="games" else ("MINTAADATOK • " if sample else "")+"Budapesti idő szerint"
         if cutoff is not None and key in {"voice-channels","voice-members","trip","sources"}:
-            traffic+=f" • mentett előzmény: {cutoff:%m.%d. %H:%M}-ig"
-        c=Card(number,title,year,traffic,total=len(specs),footer=("Játékképek: hivatalos kiadói anyagok • űrfotó: NASA/JPL" if key=="games" and config.get("game_art") else "Űrfotó: NASA/JPL • a kártya kézzel megosztható"))
+            traffic+=f" • előre összesítve: {cutoff:%m.%d. %H:%M}-ig"
+        c=Card(number,title,year,traffic,total=len(specs),footer=("Játékképek: hivatalos kiadói anyagok • űrfotó: NASA/JPL" if key=="games" and config.get("game_art") else "Űrfotók: NASA/JPL"))
         alt=title
         if key=="games":
-            c.section(310,"KÖZÖSSÉGI VÁLASZTÁS / 12 HÓNAP")
             for m in range(1,13):
-                x=56+(m-1)%2*492; y=350+(m-1)//2*126
+                x=56+(m-1)%2*492; y=305+(m-1)//2*154
                 titles=config["games"].get(str(m),[])
-                game_tile(c,x,y,MONTHS[m-1],titles,config.get("game_art",{}).get(str(m),[]))
-            alt += ": "+ "; ".join(f"{MONTHS[m-1]}: {', '.join(config['games'].get(str(m),[])) or '–'}" for m in range(1,13))
-            evergreen=config.get("evergreen")
-            if evergreen:
-                c.section(1124,"AZ ÖRÖK JÁTÉK")
-                c.text(56,1160,evergreen,49,True,c.accent)
-                alt += f"; Örök játék: {evergreen}"
-            mention=config.get("honorable_mention")
-            if mention:
-                c.text(56,1216,mention,22,False,MUTED)
-                alt+=f"; Említés: {mention}"
+                game_tile(c,x,y,FULL_MONTHS[m-1],titles,config.get("game_art",{}).get(str(m),[]))
+            alt += ": "+ "; ".join(f"{FULL_MONTHS[m-1]}: {', '.join(config['games'].get(str(m),[])) or '–'}" for m in range(1,13))
         elif key=="voice-channels":
             c.box(56,320,968,238,c.accent)
-            c.text(86,350,"ÖSSZES NAPLÓZOTT CSATLAKOZÁS",28,True,BG)
+            c.text(86,350,"ÖSSZES BELÉPÉS A HANGCSATORNÁKRA",28,True,BG)
             c.text(84,408,num(sum(voice.channels.values())),100,True,BG,900)
-            c.section(590,"TOP 5 HANGCSATORNA / CSATLAKOZÁS")
+            c.section(590,"AZ ÖT LEGGYAKRABBAN HASZNÁLT HANGCSATORNA")
             rows=ranked(voice.channels,5)
             c.rows([(names.get(cid,f"csatorna {cid}"),num(n),n) for cid,n in rows],635,110)
-            c.text(56,1200,"AFK kizárva • belépések, nem eltöltött órák",24,False,MUTED)
+            c.text(56,1200,"Az AFK-csatorna nélkül • belépések száma, nem eltöltött idő",24,False,MUTED)
             alt += ": "+ str(sum(voice.channels.values()))+" csatlakozás; "+", ".join(f"{names.get(cid,cid)}: {n}" for cid,n in rows)
         elif key=="voice-members":
-            c.section(310,"TOP 10 / KÜLÖNBÖZŐ NAPOK, AMIKOR BELÉPTEK")
+            c.section(310,"AKIK A LEGTÖBB NAPON BELÉPTEK")
             rows=voice.top_members()
             maximum=rows[0][1] if rows else 1
-            if not rows:c.text(56,370,"Nincs felismerhető adat.",32,True,MUTED)
+            if not rows:c.text(56,370,"Nincs értékelhető adat.",32,True,MUTED)
             for i,(uid,n) in enumerate(rows):
                 y=350+i*82
                 c.box(56,y,968,72)
@@ -127,7 +119,7 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
                 c.text(145,y+12,members.get(uid,f"tag {uid}"),34,True,INK,590)
                 c.text(785,y+12,f"{n} nap",31,True,c.accent,212)
                 c.d.rounded_rectangle((145,y+58,145+max(2,round(590*n/maximum)),y+62),2,fill=c.accent)
-            c.text(56,1200,"Az AFK-ba belépés nem számít. Egy nap = egy pont.",24,False,MUTED)
+            c.text(56,1200,"Minden nap csak egyszer számít, az AFK-csatorna pedig nem.",24,False,MUTED)
             alt += ": "+", ".join(f"{members.get(uid,uid)}: {n} nap" for uid,n in rows)
         elif key=="trip":
             trip=config["trip"]
@@ -135,18 +127,18 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
             alt+=f": {start:%m.%d.}–{end:%m.%d.}, {trip['travelers']} fő"
             c.box(56,310,968,190,c.accent)
             c.text(84,332,f"{start:%m.%d.} – {end:%m.%d.}",60,True,BG,730)
-            c.text(84,407,f"{trip['travelers']} FŐ • KÖZÖS KÜLDETÉS",35,True,BG,720)
+            c.text(84,407,f"{trip['travelers']} UTAZÓ • KÖZÖS KÜLDETÉS",35,True,BG,720)
             doodle=spacecraft_doodle(3,126)
             c.image.paste(doodle,(862,340),doodle)
-            for i,(label,counts) in enumerate([("CHAT / ÜZENET",chat_days),("VOICE / BELÉPÉS",voice.days if voice else None)]):
+            for i,(label,counts) in enumerate([("ÜZENETEK A SZERVEREN",chat_days),("BELÉPÉSEK A HANGCSATORNÁKRA",voice.days if voice else None)]):
                 y=526+i*331
                 c.section(y,label)
                 if counts is None:
-                    c.text(56,y+55,"Nincs voice napló.",30,True,MUTED)
+                    c.text(56,y+55,"Nincs adat a hangcsatornákról.",30,True,MUTED)
                     continue
                 days,avg,change=trip_summary(counts,trip,now)
                 if not days:
-                    c.text(56,y+55,"Nincs teljes nap.",30,True,MUTED)
+                    c.text(56,y+55,"Még nincs elég adat.",30,True,MUTED)
                     continue
                 width=30; x=70; top=y+50; bottom=y+216
                 scale=max([counts[d] for d in days]+[1])
@@ -163,20 +155,20 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
                         c.d.rounded_rectangle((xx,bottom-h,xx+22,bottom),4,fill=c.accent if start<=day<=end else MUTED)
                     if day.day in {1,8,15,23,31}:
                         c.text(xx,bottom+4,str(day.day),16,False,MUTED,29)
-                values=[f"{a:.1f}" if a is not None else "–" for a in avg]
+                values=[f"{a:.1f}".replace(".",",") if a is not None else "–" for a in avg]
                 c.text(56,y+251,f"Napi átlag: előtte {values[0]}  ·  közben {values[1]}  ·  utána {values[2]}",28,True,INK)
-                delta=f"{change:+.1%}" if change is not None else "n/a"
-                c.text(56,y+289,f"Út alatt az előző napokhoz képest: {delta}",25,True,c.accent)
+                delta=f"{change:+.1%}".replace(".",",") if change is not None else "–"
+                c.text(56,y+289,f"Változás az utazás előtti átlaghoz képest: {delta}",25,True,c.accent)
                 alt+=f"; {label}: napi átlagok {', '.join(values)}; változás {delta}"
         elif key=="sources":
-            c.section(320,"TOP 5 / FORRÁSKÉNT MEGADOTT NÉV")
+            c.section(320,"AZ ÖT LEGTÖBBSZÖR MEGJELÖLT ALKOTÓ")
             rows=creators.top()
             c.rows([(f"{i+1}. {label}",f"{num(n)} poszt",n) for i,(label,n) in enumerate(rows)],370,148)
-            c.text(56,1130,f"{sum(creators.counts.values())} felismerhető kredit",32,True,c.accent)
-            c.text(56,1185,f"{creators.skipped} nem egyértelmű kredit kimaradt • csak nevek",24,False,MUTED)
+            c.text(56,1130,f"{sum(creators.counts.values())} egyértelmű forrásmegjelölés",32,True,c.accent)
+            c.text(56,1185,f"{creators.skipped} poszt kimaradt, mert nem volt egyértelmű a név.",24,False,MUTED)
             alt += ": "+", ".join(f"{name}: {n}" for name,n in rows)
         else:
-            c.section(310,"TULAJDONOS ÁLTAL ELŐZETESEN JÓVÁHAGYOTT KÉPEK")
+            c.section(310,"VÁLOGATÁS AZ ÉV GYÖNGYSZEMEIBŐL")
             for i,(data,count) in enumerate(screenshots[:4]):
                 x=56+i%2*492; y=350+i//2*430
                 c.box(x,y,476,410)
@@ -184,7 +176,7 @@ def render_extra_cards(config, now, voice, creators, chat_days, names, members, 
                 img=ImageOps.contain(img,(444,350),Image.Resampling.LANCZOS)
                 c.image.paste(img,(x+16+(444-img.width)//2,y+12+(350-img.height)//2))
                 c.text(x+16,y+372,f"{count} reakció",24,True,c.accent,444)
-            c.text(56,1210,"Véletlen válogatás a jóváhagyott listából.",24,False,MUTED)
+            c.text(56,1210,"Válogatás a jóváhagyott képekből.",24,False,MUTED)
             alt += f": {len(screenshots[:4])} jóváhagyott képernyőkép."
         results.append((f"wrapped-extra-{key}.png",c.png(),alt[:1024]))
     return results

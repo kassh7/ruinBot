@@ -146,7 +146,7 @@ class Card:
         self.d.line((56,280,1024,280), fill="#494E68", width=2)
         self.d.line((56,1250,1024,1250), fill="#494E68", width=2)
         self.text(56,1265,scope,20,False,MUTED,830)
-        self.text(56,1296,footer or "Nyilvános előzmények • botüzenetek nélkül • űrfotó: NASA/JPL",18,False,MUTED,830)
+        self.text(56,1296,footer or "Nyilvános csatornák • botok nélkül • Űrfotók: NASA/JPL",18,False,MUTED,830)
         self.text(900,1264,f"{number:02}/{total:02}",30,True,self.accent,124)
 
     def text(self,x,y,value,size=34,bold=False,color=INK,width=968):
@@ -194,14 +194,16 @@ class Card:
         return result
 
 
-def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None):
+def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_cutoff=None, sample=False, gif_frames=None):
     """IDs resolved on the event loop; rendering itself is CPU-only."""
     year=stats.year
-    scope=f"{channel_count} előzmény • Budapest"
+    scope=f"{channel_count} csatorna/szál • budapesti idő szerint"
     if stats.end < datetime(year+1,1,1,tzinfo=BUDAPEST):
         scope+=f" • {stats.end:%m.%d. %H:%M}-ig"
     if checkpoint_cutoff is not None:
-        scope+=f" • mentett előzmény: {checkpoint_cutoff:%m.%d. %H:%M}-ig"
+        scope+=f" • előre összesítve: {checkpoint_cutoff:%m.%d. %H:%M}-ig"
+    if sample:
+        scope="MINTAADATOK • "+scope
     channel=lambda cid: "#"+channels.get(cid,f"csatorna {cid}")
     author=lambda uid: "@"+authors.get(uid,f"tag {uid}")
     cards=[]
@@ -216,9 +218,9 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     c.image.paste(sticker,(805,435),sticker)
     c.text(88,354,"ELKÜLDÖTT ÜZENET",30,True,BG)
     c.text(80,400,num(stats.messages),154,True,BG,700)
-    c.text(88,580,"Ennyi üzenetből állt az évetek.",30,True,BG,900)
-    metrics=[("Szó",stats.total_words),("Aktív tag",len(stats.authors)),
-             ("Képcsatolmány",stats.images),("Link",stats.links)]
+    c.text(88,580,"Ennyi üzenetet küldtetek idén.",30,True,BG,900)
+    metrics=[("Leírt szó",stats.total_words),("Aktív tag",len(stats.authors)),
+             ("Feltöltött kép",stats.images),("Megosztott link",stats.links)]
     for i,(label,n) in enumerate(metrics):
         c.stat(56+(i%2)*492,680+(i//2)*236,476,214,label,num(n))
 
@@ -256,8 +258,8 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
                 if placed:break
     else:
         c.text(75,340,"Nincs szófelhőhöz elegendő adat.",36,True)
-    c.section(830,"TOP 5 SZÓ")
-    c.section(1000,f"FELTÖREKVŐ SZAVAK / {year-1} (+/10 000)")
+    c.section(830,"AZ 5 LEGGYAKORIBB SZÓ")
+    c.section(1000,f"{year-1}-HÖZ KÉPEST GYAKORIBB SZAVAK (10 000 SZÓRA VETÍTVE)")
     for i,(word,n) in enumerate(ranked(stats.words)):
         c.text(58+(i%3)*326,873+(i//3)*53,f"{word}  {num(n)}",29,True,INK,312)
     for i,(word,increase,_) in enumerate(stats.trends()):
@@ -265,11 +267,11 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     if not stats.trends(): c.text(60,1048,"Nincs elég összehasonlítható adat.",30,False,MUTED)
 
     c=new("Hall of Fame")
-    c.section(310,"AZ 5 LEGTÖBB REAKCIÓT KAPOTT ÜZENET")
+    c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
     c.rows([(f"H{i}  ·  {channel(cid)}",f"{num(n)} reakció",n)
             for i,(n,_,cid) in enumerate(stats.reaction_hall(),1)],360,154)
-    c.text(56,1155,"H1–H5: ugrólinkek az összefoglaló alatt.",26,False,MUTED)
-    c.text(56,1190,"Reakciók az eredeti beolvasás idején; régi adatok nem frissültek." if checkpoint_cutoff else "Reakciók a beolvasás időpontjában.",25,False,MUTED)
+    c.text(56,1155,"H1–H5: az üzenetek linkjeit a képek alatt találod.",26,False,MUTED)
+    c.text(56,1190,"A reakciók száma az eredeti beolvasás idején." if checkpoint_cutoff else "A reakciók száma a lekéréskor.",25,False,MUTED)
 
     c=new("A legkaotikusabb nap")
     busy=stats.busiest_day()
@@ -281,33 +283,42 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
         c.text(82,490,num(busy[1]),171,True,BG,690)
         c.text(86,690,"ÜZENET EGYETLEN NAPON",38,True,BG,680)
         c.stat(56,915,968,215,"Legpörgősebb csatorna",channel(busy[2]))
-        c.text(56,1160,"D1: az aznapi beszélgetés eleje.",28,False,MUTED)
+        c.text(56,1160,"D1: az aznapi beszélgetés első üzenete.",28,False,MUTED)
     else:c.text(56,330,"Nincs adat.",40,True,MUTED)
 
     c=new("Az év mémjei")
-    groups=[("ÍRT EMOJIK",stats.emojis,emoji_label),("REAKCIÓK",stats.reaction_emojis,emoji_label),
+    groups=[("LEGGYAKORIBB EMOJIK",stats.emojis,emoji_label),("REAKCIÓK",stats.reaction_emojis,emoji_label),
             ("MATRICÁK",stats.stickers,str)]
     for i,(title,counts,label) in enumerate(groups):
-        y=310+i*220
+        y=310+i*168
         c.section(y,title)
         entries=ranked(counts,3)
         if not entries:c.text(58,y+45,"Nincs adat.",30,False,MUTED)
         for j,(key,n) in enumerate(entries):
-            c.box(56+j*328,y+43,312,158)
-            c.text(70+j*328,y+54,label(key),25,True,INK,286)
-            c.text(70+j*328,y+100,"×"+num(n),49,True,c.accent,286)
-    c.section(975,"ISMÉTELT GIF-LINKEK")
+            c.box(56+j*328,y+37,312,121)
+            c.text(70+j*328,y+45,label(key),25,True,INK,286)
+            c.text(70+j*328,y+78,"×"+num(n),43,True,c.accent,286)
+    c.section(830,"LEGTÖBBSZÖR MEGOSZTOTT GIF-EK")
     gifs=[(key,n) for key,n in ranked(stats.gifs,3) if n>1]
-    if not gifs:c.text(56,1025,"Nincs ismételt GIF-link.",30,False,MUTED)
-    for i,(_,n) in enumerate(gifs):
-        c.stat(56+i*328,1025,312,157,f"G{i+1}  / GIF","×"+num(n))
-    c.text(56,1201,"G1–G3: ugrólinkek • emoji-statisztika közelítő.",22,False,MUTED)
+    gif_frames=gif_frames or {}
+    if not gifs:c.text(56,886,"Nincs többször megosztott GIF.",30,False,MUTED)
+    for i,(key,n) in enumerate(gifs):
+        x=56+i*328
+        c.box(x,875,312,300)
+        frame=gif_frames.get(key)
+        if frame is not None:
+            frame=ImageOps.contain(frame,(286,211),Image.Resampling.LANCZOS)
+            c.image.paste(frame,(x+13+(286-frame.width)//2,888+(211-frame.height)//2))
+        else:
+            c.text(x+13,970,"Nincs előnézet",25,True,MUTED,286)
+        c.text(x+15,1115,f"G{i+1}  •  {num(n)}×",37,True,c.accent,282)
+    c.text(56,1201,"G1–G3: az eredeti animációk linkjei • az emojik száma becslés." if gifs else "Az emojik száma becslés.",22,False,MUTED)
 
     c=new("Csatornarangsor")
-    c.section(308,"ÜZENETSZÁM / RÉSZESEDÉS / AKTÍV TAGOK")
-    c.rows([(channel(cid),f"{num(n)} · {n/stats.messages:.1%} · {len(stats.channel_members[cid])} tag",n)
+    c.section(308,"ÜZENETSZÁM / ARÁNY / AKTÍV TAGOK")
+    c.rows([(channel(cid),f"{num(n)} · {n/stats.messages:.1%} · {len(stats.channel_members[cid])} tag".replace(".",","),n)
             for cid,n in ranked(stats.channels)],350,112)
-    c.section(945,"LEGTÖBB KÜLÖNBÖZŐ TAG")
+    c.section(945,"AHOL A LEGTÖBBEN ÍRTAK")
     c.rows([(channel(cid),f"{num(n)} tag",n) for cid,n in ranked(
           {cid:len(members) for cid,members in stats.channel_members.items()},3)],985,82,3)
 
@@ -315,9 +326,9 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     peak=ranked(stats.hours,1)
     if peak:
         (day,hour),n=peak[0]
-        c.stat(56,320,968,210,"Legforgalmasabb idősáv",f"{DAYS[day]} {hour:02}:00–{hour:02}:59")
+        c.stat(56,320,968,210,"Legpörgősebb óra",f"{DAYS[day]} {hour:02}:00–{hour:02}:59")
         c.text(60,550,f"{num(n)} üzenet az évben",38,True,c.accent)
-    c.section(642,"HETI HŐTÉRKÉP / ÓRÁNKÉNT")
+    c.section(642,"MIKOR PÖRGÖTT A CHAT?")
     # A full-width heatmap in the same visual language as the rest of the cards.
     c.box(56,690,968,460)
     top=max(stats.hours.values(),default=0)
@@ -333,10 +344,10 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
             x=x0+hour*cellx;y=y0+day*celly
             c.d.rounded_rectangle((x,y,x+30,y+39),6,fill=color)
     c.text(72,1100,f"0 → {num(top)} üzenet",25,True,c.accent)
-    c.text(56,1174,"Budapest helyi idő • az év összes üzenete",28,False,MUTED)
+    c.text(56,1174,"Budapesti idő szerint • az év összes üzenete",28,False,MUTED)
 
-    c=new("Havi megszállottságok")
-    c.section(310,"A HÓNAP 2 LEGGYAKORIBB KULCSSZAVA")
+    c=new("Hónapról hónapra")
+    c.section(310,"HAVONTA A KÉT LEGGYAKORIBB KULCSSZÓ")
     for m in range(1,13):
         x=56+((m-1)%2)*492; y=350+((m-1)//2)*108
         words=", ".join(w for w,_ in ranked(stats.month_words.get(m,{}),2)) or "–"
@@ -348,18 +359,18 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
     for i,(p,n) in enumerate(phrases):
         c.text(56,1054+i*43,f"{p}  ×{num(n)}",28,True,INK)
     if not phrases:c.text(56,1054,"Nincs adat.",28,False,MUTED)
-    if stats.phrases_truncated:c.text(56,1190,"Kifejezésszámlálás korlátozva (memóriahatár).",22,False,MUTED)
+    if stats.phrases_truncated:c.text(56,1190,"A kifejezések számlálását korlátozza a memória.",22,False,MUTED)
 
-    c=new("A yap-ranglista")
-    c.section(310,"LEGTÖBB ÜZENET")
+    c=new("A szerver szószátyárai")
+    c.section(310,"AKIK A LEGTÖBBET ÍRTAK")
     c.rows([(author(uid),f"{num(n)} üzenet",n) for uid,n in ranked(stats.authors,3)],350,112,3)
     avg=ranked({uid:stats.author_words[uid]/count for uid,count in stats.authors.items() if count>=10},1)
     reaction=ranked({uid:n for uid,n in stats.reactions_received.items() if n},1)
     replies=ranked(stats.replies_received(),1)
     for i,(label,rows,fmt) in enumerate([
-        ("Leghosszabb átlag (min. 10 üzenet)",avg,lambda v:f"{v:.1f} szó"),
-        ("Legtöbb kapott reakció",reaction,lambda v:num(v)),
-        ("Legtöbb közvetlen válasz",replies,lambda v:num(v))]):
+        ("Leghosszabb üzenetek átlagosan (legalább 10 üzenet)",avg,lambda v:f"{v:.1f} szó".replace(".",",")),
+        ("Aki a legtöbb reakciót kapta",reaction,lambda v:num(v)),
+        ("Aki a legtöbb választ kapta",replies,lambda v:num(v))]):
         y=712+i*164
         c.box(56,y,968,148)
         c.text(78,y+12,label,27,True,MUTED)
@@ -370,18 +381,19 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
         else:c.text(78,y+60,"Nincs adat.",36,False,MUTED)
 
     c=new("Az év alakulása")
-    def change(n,prev):return f"{(n-prev)/prev:+.1%}" if prev else "n/a"
-    c.stat(56,305,476,174,"Üzenetváltozás",change(stats.messages,stats.previous_messages))
-    c.stat(548,305,476,174,"Aktív tagok változása",change(len(stats.authors),len(stats.previous_authors)))
+    def change(n,prev):return f"{(n-prev)/prev:+.1%}".replace(".",",") if prev else "–"
+    c.stat(56,305,476,174,"Üzenetek számának változása",change(stats.messages,stats.previous_messages))
+    c.stat(548,305,476,174,"Aktív tagok számának változása",change(len(stats.authors),len(stats.previous_authors)))
     c.text(56,493,f"{year-1}: {num(stats.previous_messages)} üzenet • {len(stats.previous_authors)} aktív tag",29,True,INK)
     peak=ranked(stats.month_messages,1)
-    c.text(56,535,f"Csúcshónap: {MONTHS[peak[0][0]-1] if peak else '–'}",28,True,c.accent)
-    c.text(56,580,f"{year}: eddig • {year-1}: teljes év",26,False,MUTED)
+    c.text(56,535,f"A legpörgősebb hónap: {MONTHS[peak[0][0]-1] if peak else '–'}",28,True,c.accent)
+    partial=stats.end < datetime(year+1,1,1,tzinfo=BUDAPEST)
+    c.text(56,580,f"{year}: {stats.end:%m.%d.}-ig • {year-1}: teljes év" if partial else f"Két teljes naptári év összehasonlítása",26,False,MUTED)
     chart_bounds=(46,618,1034,1216)
     patch=c.image.crop(chart_bounds)
     patch=Image.blend(patch,Image.new("RGB",patch.size,BG),.55)
     c.image.paste(patch,chart_bounds[:2])
-    c.section(630,f"HAVI ÜZENETEK / TAGOK     {year}  vs  {year-1}")
+    c.section(630,f"HAVI ÜZENETSZÁM ÉS AKTÍV TAGOK  •  {year} / {year-1}")
     peak=max([*stats.month_messages.values(),*stats.previous_month_messages.values(),1])
     for m in range(1,13):
         y=674+(m-1)*45
@@ -392,5 +404,6 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
         if p: c.d.rounded_rectangle((174,y+21,174+max(2,round(p/peak*335)),y+30),4,fill=MUTED)
         c.text(530,y,f"{num(n)} / {len(stats.month_members[m])} tag" if elapsed else "–",23,True,INK,250)
         c.text(808,y,f"tavaly {num(p)}",23,False,MUTED,214)
-    c.text(56,1220,"Az aktuális év még lehet részleges.",20,False,MUTED)
+    if partial:
+        c.text(56,1220,"Az idei adatok még nem fedik le a teljes évet.",20,False,MUTED)
     return [card.png() for card in cards]
