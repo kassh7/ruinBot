@@ -113,7 +113,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             public=await run_and_review(chat)
             self.assertEqual(preview,public)
 
-    async def test_twenty_card_package_is_split_into_exactly_two_messages(self):
+    async def test_seventeen_card_package_is_split_into_exactly_two_messages(self):
         guild=mock_guild();chat=mock_channel(10);guild.text_channels=[chat]
         requester=MagicMock();requester.send=AsyncMock(return_value=AsyncMock())
         cog=Wrapped(MagicMock())
@@ -121,14 +121,14 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         from utils.wrapped import WrappedStats
         stats=WrappedStats(2026,now)
         config={"year":2026,"games":{"1":["Game"]}}
-        main=[(f"main-{i}.png",b"data",f"Main {i}") for i in range(14)]
+        main=[(f"main-{i}.png",b"data",f"Main {i}") for i in range(11)]
         bonus=[(f"bonus-{i}.png",b"data",f"Bonus {i}") for i in range(6)]
         with patch("cogs.wrapped.load_config",return_value=config),patch("cogs.wrapped.load_hall_exclusions",return_value=set()),patch.object(
                 cog,"run",new=AsyncMock(return_value=(stats,[chat],set(),"**Szerver Wrapped 2026**",main,set()))),patch.object(
                 cog,"run_extras",new=AsyncMock(return_value=bonus)):
             await cog.run_package(guild,requester,AsyncMock(),2026,now,config,set(),False,chat)
         self.assertEqual(chat.send.await_count,2)
-        self.assertEqual([len(call.kwargs["files"]) for call in chat.send.call_args_list],[10,10])
+        self.assertEqual([len(call.kwargs["files"]) for call in chat.send.call_args_list],[10,7])
         self.assertEqual([f.filename for call in chat.send.call_args_list for f in call.kwargs["files"]],
                          [name for name,_,_ in main+bonus])
         self.assertIn("Folytatás",chat.send.call_args_list[1].args[0])

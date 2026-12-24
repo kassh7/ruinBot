@@ -269,66 +269,81 @@ def render_hall_card(year,scope,channels,hits,previews,frames,checkpoint_cutoff=
 
 
 def hall_page_groups(entries):
-    """Keep rankings in order; one large image per page, compact short text after it."""
-    groups=[]
-    for rank,entry in enumerate(entries or [],1):
-        if entry.frame is not None:
-            groups.append([(rank,entry)])
-        elif not groups or (groups[-1][0][1].frame is not None
-                            and (len(groups[-1])>=3 or len(entry.excerpt)>100)):
-            groups.append([(rank,entry)])
-        else:
-            groups[-1].append((rank,entry))
-    return groups or [[]]
+    """The winner has a dedicated card; places 2–5 share equal grid tiles."""
+    ranked_entries=list(enumerate((entries or [])[:5],1))
+    return ([ranked_entries[:1],ranked_entries[1:]]
+            if len(ranked_entries)>1 else [ranked_entries])
+
+
+def centered_excerpt(card,x,y,width,height,value,size=36):
+    """Measured line wrapping, bounded output and true two-axis centering."""
+    rest=clean(value,350)
+    if not rest or width<=0 or height<=0:
+        return
+    f=font(size)
+    step=size+8
+    max_lines=max(1,height//step)
+    lines=[]
+    while rest and len(lines)<max_lines:
+        if card.d.textlength(rest,font=f)<=width:
+            lines.append(rest)
+            break
+        end=1
+        while end<len(rest) and card.d.textlength(rest[:end+1],font=f)<=width:
+            end+=1
+        if len(lines)==max_lines-1:
+            part=rest[:end].rstrip()
+            while part and card.d.textlength(part+"…",font=f)>width:
+                part=part[:-1].rstrip()
+            lines.append(part+"…")
+            break
+        split=rest.rfind(" ",0,end+1)
+        if split>0:
+            end=split
+        lines.append(rest[:end].strip())
+        rest=rest[end:].lstrip()
+    bounds=[card.d.textbbox((0,i*step),line,font=f) for i,line in enumerate(lines)]
+    top=min(box[1] for box in bounds)
+    bottom=max(box[3] for box in bounds)
+    base_y=y+(height-(bottom-top))/2-top
+    for i,(line,box) in enumerate(zip(lines,bounds)):
+        left=x+(width-(box[2]-box[0]))/2-box[0]
+        card.d.text((round(left),round(base_y+i*step)),line,font=f,fill=INK)
 
 
 def render_hall_pages(year,scope,channels,entries,start_page=3,total=None):
-    """Media gets near full-page space instead of tiny thumbnails; never crop."""
+    """Approved two-card layout, keeping images whole and names understated."""
     groups=hall_page_groups(entries)
     total=total if total is not None else 9+len(groups)
     pages=[]
     for offset,group in enumerate(groups):
         c=Card(start_page+offset,"Hall of Fame",year,scope,total=total)
-        c.section(310,"AZ ÉV ÖT LEGNÉPSZERŰBB ÜZENETE")
+        c.section(310,"AZ ÉV LEGNÉPSZERŰBB ÜZENETE" if offset==0 else
+                  f"A 2–{group[-1][0]}. LEGNÉPSZERŰBB ÜZENET" if len(group)>1 else "A 2. LEGNÉPSZERŰBB ÜZENET")
         if not group:
             c.text(60,360,"Nincs adat.",38,True,MUTED)
-        def heading(rank,entry,x,y,w):
+        for i,(rank,entry) in enumerate(group):
+            spotlight=offset==0
+            x,y,w,h=(56,350,968,864) if spotlight else (56+i%2*492,350+i//2*438,476,426)
+            c.box(x,y,w,h)
             label=channels.get(entry.channel_id,f"csatorna {entry.channel_id}")
-            c.text(x+18,y+12,f"H{rank} · #{label}",29,True,INK,w-330)
-            c.text(x+18,y+50,entry.author_name,29,True,c.accent,w-36)
-            c.text(x+w-300,y+12,f"{num(entry.count)} reakció",27,True,c.accent,280)
-        if group and group[0][1].frame is not None:
-            rank,entry=group[0]
-            text_count=len(group)-1
-            main_h=864-text_count*155
-            c.box(56,350,968,main_h)
-            heading(rank,entry,56,350,968)
-            has_text=bool(entry.excerpt and not entry.excerpt.startswith("["))
-            # Reserve text space only if the message actually contains words.
-            caption_h=105 if has_text else 0
-            area_w,area_h=936,main_h-100-caption_h
-            frame=ImageOps.contain(entry.frame.convert("RGB"),(area_w,area_h),Image.Resampling.LANCZOS)
-            c.image.paste(frame,(72+(area_w-frame.width)//2,440+(area_h-frame.height)//2))
-            if has_text:
-                c.excerpt(74,350+main_h-caption_h+5,entry.excerpt,width=932,lines=3,size=25)
-            for i,(r,item) in enumerate(group[1:]):
-                y=350+main_h+12+i*155
-                c.box(56,y,968,143)
-                heading(r,item,56,y,968)
-                c.excerpt(74,y+89,item.excerpt,width=932,lines=2,size=23)
-        elif group:
-            # One column, not a row of tiny tiles. Give a long post more space.
-            gap=12
-            weights=[max(2,min(6,2+len(item.excerpt)//72)) for _,item in group]
-            minimum=145
-            available=864-gap*(len(group)-1)-minimum*len(group)
-            heights=[minimum+round(available*weight/sum(weights)) for weight in weights]
-            y=350
-            for (r,item),h in zip(group,heights):
-                c.box(56,y,968,h)
-                heading(r,item,56,y,968)
-                c.excerpt(74,y+91,item.excerpt,width=932,lines=max(1,(h-100)//32),size=27)
-                y+=h+gap
+            reaction_w=250 if spotlight else 152
+            c.text(x+18,y+12,f"H{rank} · #{label}",29 if spotlight else 24,True,INK,w-reaction_w-48)
+            c.text(x+w-reaction_w-25,y+13,f"{num(entry.count)} reakció",26 if spotlight else 22,True,c.accent,reaction_w)
+            c.text(x+18,y+49,entry.author_name,22 if spotlight else 21,False,MUTED,w-36)
+            text_w=w-36
+            if entry.frame is not None:
+                has_text=bool(entry.excerpt and not entry.excerpt.startswith("["))
+                caption_h=(125 if spotlight else 88) if has_text else 0
+                area_w,area_h=text_w,h-84-18-caption_h
+                frame=ImageOps.contain(entry.frame.convert("RGB"),(area_w,area_h),Image.Resampling.LANCZOS)
+                c.image.paste(frame,(x+18+(area_w-frame.width)//2,y+81+(area_h-frame.height)//2))
+                if has_text:
+                    centered_excerpt(c,x+18,y+h-caption_h-6,text_w,caption_h-8,entry.excerpt,
+                                      size=32 if spotlight else 26)
+            else:
+                centered_excerpt(c,x+18,y+84,text_w,h-102,entry.excerpt,
+                                  size=46 if spotlight else 40 if len(entry.excerpt)<14 else 36)
         pages.append(c)
     return pages
 
