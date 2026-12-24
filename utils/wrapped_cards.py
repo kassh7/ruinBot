@@ -482,7 +482,8 @@ def render_cards(stats, guild_id, channel_count, channels, authors, checkpoint_c
         else:
             c.text(x+13,970,"Nincs előnézet",25,True,MUTED,286)
         c.text(x+15,1115,f"G{i+1}  •  {num(n)}×",37,True,c.accent,282)
-    c.text(56,1201,"G1–G3: az eredeti animációk linkjei • az emojik száma becslés." if gifs else "Az emojik száma becslés.",22,False,MUTED)
+    if gifs:
+        c.text(56,1201,"G1–G3: az eredeti animációk linkjei.",22,False,MUTED)
 
     c=new("Csatornarangsor")
     c.section(308,"ÜZENETSZÁM / ARÁNY / AKTÍV TAGOK")
