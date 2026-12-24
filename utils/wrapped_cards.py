@@ -146,7 +146,7 @@ class Card:
         self.d.line((56,280,1024,280), fill="#494E68", width=2)
         self.d.line((56,1250,1024,1250), fill="#494E68", width=2)
         self.text(56,1265,scope,20,False,MUTED,830)
-        self.text(56,1296,footer or "Nyilvános csatornák • botok nélkül • Űrfotók: NASA/JPL",18,False,MUTED,830)
+        self.text(56,1296,footer or "Közös csatornák • botok nélkül • Űrfotók: NASA/JPL",18,False,MUTED,830)
         self.text(900,1264,f"{number:02}/{total:02}",30,True,self.accent,124)
 
     def text(self,x,y,value,size=34,bold=False,color=INK,width=968):
