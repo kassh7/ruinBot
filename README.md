@@ -1,85 +1,232 @@
-ez csak cirkadián adjusztment nem igazi bruszt tesomsz.
+# ruinBot
 
-szófelhő:
-- `/wordcloud` — mindenki, minden olvasható csatorna, összes eddigi év.
-- `/wordcloud csatorna:#általános userek:@példa1 @példa2 @példa3 ev:2025` — a megadott csatornában a megjelölt userek 2025-ös üzeneteiből csinál szófelhőt. Egy usert is megadhatsz, többet szóközzel egymás után.
-- `/wordcloud userek:@példa1 ev:2026` — ugyanez 2026-ra, minden csatornában. Az év 2025-től kérhető.
-- `/wordcloud csatorna:#általános ev:all` — az adott csatorna összes eddigi éve, mindenkitől.
+> ez csak cirkadián adjusztment nem igazi bruszt tesomsz.
 
-Ha a csatornát üresen hagyod, minden olvasható csatornát néz. Ha szöveges csatornát, hangcsatornát vagy fórumot adsz meg, a hozzá tartozó szálakat is nézi; ha magát a szálat választod, csak azt. Üres userlista mindenkit jelent, üres év az összes eddigi évet. A Markov-korpusz (`usr/markov`) csak a szöveget őrzi, szerző és dátum nélkül, ezért a szófelhő a Discord csatornaelőzményeiből dolgozik. Az üzenetek szerzőjét, évét, csatornáját és szavait a `usr/wordcloud.sqlite3` indexeli: az új üzenetek menet közben bekerülnek, a régi előzményt csatornánként egyszer olvassa végig, utána csak az azóta jött üzeneteket kéri le. A parancs folyamatjelzőt mutat: `██████▒░░░░░░ 46%`. Ha a beolvasás 5 perc alatt nem ér véget, az addig indexelt üzenetekből rajzol, és a Folytatás gombbal onnan lehet tovább tölteni, akár többször, újraindítás után is. A gomb töltés közben nem indít második keresést. A felhő fekete hátterű, sűrű, vízszintes és függőleges szavakkal, legfeljebb 200 szóval. A jóváhagyott töltelékszavak és a Discordos zajszavak kimaradnak a felhőből, a régi indexelt adatokból is. Törölt üzenet, illetve olyan csatorna, amihez nincs Read Message History joga, kimarad. Nincs új függőség vagy `.env` beállítás; a cog automatikusan betöltődik, a parancs a következő induláskori slash sync után jelenik meg.
+Magyar nyelvű Discord-bot közösségi hülyeségekhez, Markov-láncos szöveggeneráláshoz és néhány tényleg hasznos dologhoz. Python 3.12 és discord.py 2.x.
 
-### Szerver Wrapped
-- `/wrapped ev:2026` — alapkártyák és a konfigurált bónuszok, privát jóváhagyás után a futtatás csatornájába; az év elhagyva az aktuális budapesti év.
-- `/wrapped_cancel` — a jelenlegi beolvasás megszakítása; mindkét parancsot kizárólag a bot tulajdonosa használhatja (a bot saját tulajdonos-ellenőrzése alapján). Alapból le vannak tiltva a normál tagoknak; Discord-adminok láthatják őket, de nem futtathatják, ha nem a bot tulajdonosai. Ha a bot tulajdonosa nem admin az adott szerveren, a szerver Integrációk beállításaiban külön engedélyezni kell neki a két slash parancsot. A folyamatjelzések, választók és jóváhagyások kizárólag DM-ben vannak. A csatornába csak a kész összefoglaló kerül, legfeljebb két üzenetben.
+- [Telepítés](#telepítés)
+- [Parancsok](#parancsok)
+- [Automatikus funkciók](#automatikus-funkciók)
+- [Üzemeltetés és fejlesztés](#üzemeltetés-és-fejlesztés)
 
-A bot az adott és az előző naptári év elérhető üzeneteit olvassa (Budapest idő szerint, az indítás pillanatáig), egyszerre legfeljebb négy csatornában. A bot minden olyan nem kizárt csatornát, aktív és archivált szálat beolvas, amelyhez a bot és a tulajdonos megtekintési és előzményolvasási joga is megvan. Nem szűr a többi tag, az @everyone vagy a célcsatorna közönsége alapján. Privát szálnál a tényleges tagságot vagy a Manage Threads jogot is ellenőrzi. Az olvasható korhatáros és szerepkörrel korlátozott csatornák is számítanak, ha nincsenek kizárva; a tulajdonos ellenőrizze a /wrapped_scope listát és a privát /wrapped_dry_run előnézetet közzététel előtt. Korhatáros csatornából és privát szálból nyers GIF-képet nem másol a kártyára. A konfigurált voice/forrás/screenshot források továbbra is csak a megfelelő külön kártyákhoz használhatók. Közzététel előtt újra ellenőrzi a bot/tulajdonos jogait és a kizárási listát. Nem menti a nyers üzeneteket, és nem használja/módosítja a szófelhő SQLite indexét; alapból friss előzményből számol, előkészített mentés esetén az új üzenetekkel folytatja. A linkek eredeti üzenetekre mutatnak, nem küld ki közvetlen GIF-URL-t. A Hall of Fame a végső futáskor tölti le az öt nyertes üzenet szövegrészletét és az elérhető képcsatolmány/Discord-embed állóképét. Ugyanazt a csatornaszűrést használja, mint az összesítés: szerepkörrel korlátozott vagy korhatáros, de olvasható és nem kizárt forrásból is megjelenítheti a szöveget és a képet. Közzététel előtt a tulajdonos ellenőrizze a privát előnézetet. A törölt üzenetek helyére a következő helyezett kerül. A privát előnézetben kiválaszthatók a kihagyandó üzenetek, és a következő helyezett kártyája azonnal megjelenik; a végleges válogatást külön jóvá kell hagyni. A kizárások csak az adott évi Hall of Fame rangsort érintik, a többi statisztikát nem. A ranglista nem pingeli a tagokat.
+## Telepítés
 
-A tíz rész: üzenetek/szavak/aktív tagok/képek/linkek; szókincs és gyakoriságnövekedés; legtöbb reakciót kapott öt üzenet; csúcsnap; emojik/reakciók/matricák/ismételt GIF-linkek; csatornarangsor; óránkénti heti hőtérkép; havi kulcsszavak és visszatérő szópárok; yap-ranglista; havi aktivitás és előző év összehasonlítása. A tíz rész külön, 1080×1350 képpontos, űropera hangulatú infografika; a Hall of Fame első helyezettje külön kártyát kap, a 2–5. helyezettek egyenlő méretű 2×2 rácsban jelennek meg. A szerző neve kisebb, a szöveges üzenetek középre kerülnek, a reakciószám alatt az öt leggyakoribb konkrét reakcióemoji képe látszik; a főcsomag legfeljebb 11, a bónuszokkal együtt legfeljebb 17 kép (10 kép üzenetenként). A szófelhő és hőtérkép a megfelelő kártyán jelenik meg. A H1–H5, D1 és G1–G3 ugrólinkek a képek mellett vannak. Az azonos nevű (kis/nagybetű és ~szám utótag nélkül) egyedi emojik közös pontszámot kapnak. A három-három emoji, reakció és matrica helyben vagy a Discord CDN-ről kap tényleges képet; ha nem elérhető vagy Lottie, marad a név. A top három ismételt GIF egy-egy álló előnézete az ötödik kártyán jelenik meg, ha az eredeti nyilvános üzenet Discord-embedjének képe vagy ismert GIF-CDN-es kép elérhető. Csak képfájlt tölt le, méret- és időkorláttal, átirányítás nélkül. Nem tölt le tetszőleges külső URL-t vagy videót, nem tárolja a képet; hiányzó előnézetnél az eredeti üzenet linkje marad. A kártyák valódi NASA űrfelvételeket és saját fekete-fehér űrhajódíszeket használnak; az [űrfotók forrásai](res/wrapped/CREDITS.md) itt találhatók. A kártyák alternatív szöveget is kapnak. A személyes ranglistákon csak a szerver jelenlegi, névvel feloldható tagjai szerepelnek; a kilépett tagok üzenetei továbbra is számítanak az összesített statisztikában. A szókincs és havi kulcsszavak MIT-licencű [magyar és angol stopword listát](res/wrapped/stopwords/README.md) és ékezetfüggetlen szűrést használnak. A szavak/emoji/kifejezések szöveg-alapú közelítések (nem AI-témafelismerés); a szópárok számlálója 100 000 egyedi kifejezésnél korlátozott, amit az eredmény jelez. A reakciók a beolvasáskor látható darabszámok, nem az adott évben történt reakciók. Az előző teljes évhez hasonlítja az aktuális, esetleg még nem teljes évet. A tagok a vizsgált időszakban üzenetet küldő, nem bot felhasználók; a bot-, webhook- és rendszerüzenetek kimaradnak. Képek: csatolmányok, a GIF-rangsor felismerhető GIF-linkek alapján készül.
+### 1. Discord alkalmazás
 
-A folyamatjelző a beolvasott üzeneteket és elkészült csatornákat mutatja, nem becsült százalékot. Hosszú historynál percekig vagy tovább futhat a Discord API rate limitje miatt; a bot saját üzenetét frissíti, így nincs 15 perces interakciós token-korlát. Szerverenként egy futás lehet. Ha a bot újraindul, jogosultság változik vagy hiba történik, a futást újra kell indítani; hiányos összefoglalót nem publikál. A szövegstatisztikához Message Content intent kell. Nincs új függőség, a cog a következő induláskori slash sync után érhető el.
+1. Hozz létre egy alkalmazást és egy botot a [Discord Developer Portalon](https://discord.com/developers/applications).
+2. A **Bot** oldalon kapcsold be mindhárom Privileged Gateway Intentet: Presence, Server Members és Message Content.
+3. Hívd meg a botot a szerveredre a `bot` és az `applications.commands` scope-pal.
+4. A [main.py](main.py) fájlban állítsd át a `sync_guild` azonosítóját a saját szervered ID-jára. A slash parancsok induláskor erre a szerverre szinkronizálódnak.
 
-#### Előkészítés és bónuszkártyák (kizárólag bottulajdonosnak)
+**Jogosultságok:** a működéshez a botnak látnia kell a használni kívánt csatornákat, olvasnia az előzményeket, üzenetet és fájlt kell tudnia küldeni, illetve embedet megjeleníteni. Egyes funkciók további jogokat igényelnek:
 
-- `/wrapped_prepare ev:2026`: előre beolvassa és atomi gzip/JSON mentésbe írja az összesítéseket, eredményt nem küld szervercsatornára. A folyamatjelzés DM-ben érkezik; nincs 15 perces interaction-token korlát. A fájlok a perzisztens, gitből kizárt `usr/wrapped_checkpoints/` könyvtárban maradnak újraindítás/frissítés után is. Nyers üzenetszöveg és képek nincsenek bennük. A szóstatisztikák, üzenetazonosítók, darabszámok és a privát bónuszok összesítései helyben tárolódnak.
-- Január 1-jén `/wrapped ev:2026` betölti a decemberi mentést, csak a mentés időpontjától az év végéig olvas a már ismert csatornákban; az új csatornákat teljesen beolvassa. Megváltozott kizárás, eltűnt/korlátozott csatorna vagy hibás mentés esetén biztonságosan teljes újraolvasás történik. Újabb `/wrapped_prepare` futás is folytathatja a mentést. Ez snapshot: korábbi szerkesztések, törlések és azóta változó reakciók nem frissülnek. A teljes újraolvasás `ujra:True` opcióval kérhető mindhárom parancsnál. Megszakításkor csak a már teljesen elkészült atomi mentés marad elérhető.
-- `/wrapped_dry_run ev:2026`: az alapkártyákat és a konfigurált bónuszokat is kizárólag a bot tulajdonosának küldi el privát üzenetben. Ugyanazt az összesítést használja, mint a nyilvános parancs, az előkészített mentést is betöltheti. A teljesen beolvasott és ellenőrzött alap- és bónuszösszesítést atomi mentésbe írja, ugyanúgy mint a prepare; a következő futás csak az új előzményt olvassa. Az összes jóváhagyás után pontosan ugyanazokat a záró üzeneteket és kártyákat küldi DM-ben, mint a /wrapped a szerveren; a szerverre sem folyamatjelzést, sem eredményt nem küld. Az opcionális `ujra:True` és `jovahagyott:123,456` ugyanúgy működik.
-- `/wrapped_extras ev:2026`: tulajdonosi DM-be készíti a bónusz infografikákat: kézzel kiválasztott havi játékok, top hangcsatorna-belépések, tíz legtöbb külön napon belépő tag, utazási hónap chat/voice grafikonja, top öt forráskredit. Külön fájl/üzenet, így a tíz alapkártya csatolmánylimitje nem gond. A törölt hangcsatornák korábbi belépéseit továbbra is számolja; nevük opcionálisan a `voice_channel_names` ID–név táblában adható meg. A voice Dyno-féle "joined voice channel" embedekből számol, a konfigurált AFK-csatornákat kizárja; napok Budapest szerint, belépések, nem órák. Az utazás előtti/alatti/utáni teljes naptári napok átlagát hasonlítja össze. A forrás csak egyetlen, egyszerű felhasználónevet tartalmazó média-csatolmányos posztokat számol, kis/nagybetűt egységesítve; semmilyen média vagy forráslink nem kerül letöltésre/kiírásra. Bónuszforrások nincsenek az általános nyilvános statisztikában.
-- A screenshot szál top 15 reakciószámú üzenete közül legfeljebb négy, véletlenszerűen kiválasztott állókép külön-külön tulajdonosi DM-be érkezik. Mindegyiket az Elfogadás/Elutasítás gombokkal lehet elbírálni; elutasításkor ugyanabban a DM-ben automatikusan megjelenik a következő, még nem látott jelölt, amíg van ilyen. A Kivágott kép feltöltése gombbal a tulajdonos a saját gépén kivágott PNG/JPG/WEBP képet (max. 8 MB) töltheti fel: beküldéskor az eredeti helyett ez a kép lesz elfogadva, és csak ez kerül a kártyára. Az összes hely elbírálása után a kizárólag elfogadott képeket tartalmazó kártya a végleges Wrapped része; az önálló /wrapped_extras továbbra is külön DM-be küldi. A tulajdonos ellenőrzi a relevanciát, az érintettek engedélyét és a személyes adatok takarását. Csak a /wrapped végleges csomagja kerül ki a szerverre az összes jóváhagyás után; a képek nem kerülnek mentésbe. Ha a jóváhagyás 30 perc alatt nem fejeződik be, a végleges csomag nem kerül kiküldésre. A korábbi `jovahagyott:123,456,...` paraméter továbbra is használható a konfigurált szálban, az adott évből származó, már ellenőrzött csatolmányra. A bot csak közvetlen, méretkorlátos Discord-képcsatolmányokat tölt le, külső URL-eket nem.
-- A bónuszokat az opcionális `usr/wrapped_extras.json` fájl engedélyezi (példa: [wrapped_extras.example.json](res/wrapped/wrapped_extras.example.json)). Másold a perzisztens usr kötetbe, cseréld a példa-ID-ket a sajátjaidra, a nem kívánt kulcsokat töröld. A beállításokat ne commitold. Opcionálisan a `game_art` mezőben add meg a havi címekhez sorrendben tartozó helyi JPG/PNG/WebP fájlneveket; a képek a `usr/wrapped_game_art/` könyvtárba kerülnek. A kétjátékos hónapok képeit a kártya kettéosztja, hiányzó kép esetén sima háttér marad. A játékok képeihez nincs hálózati lekérés, és a licenceletlen játék-artwork nincs a repóban. Az előkészítés a konfigurált voice/forrás/utazás darabszámait is menti; screenshotok és reakciójelöltek a végső futáskor frissek. Az önálló /wrapped_extras eredményei kizárólag DM-be kerülnek; a /wrapped jóváhagyott bónuszai a végleges csomag részei. Semmilyen AI/API szolgáltatásnak nem küld üzenetszöveget. A botnak és a tulajdonosnak is hozzáférés kell a konfigurált előzményekhez.
-- `/wrapped_scope`: privát diagnosztika, amely megmutatja a bevont/kizárt csatornákat és elérhető aktív/archivált szálakat, valamint a kizárások okát. Nem tölt le üzeneteket. A `excluded_channels` mezőben megadott csatornák és szálaik (kategória-ID esetén annak csatornái is) kimaradnak. Üres összesítés nem kerül mentésre. A szűrés változása miatt az 1–4-es verziójú mentéseket a bot automatikusan érvényteleníti.
-- `/wrapped_hall_exclude ev:2026 uzenetek:123,456`: tulajdonosi parancs a Hall of Fame kizárások tartós mentéséhez, akár eredeti üzenetlinkkel. Az `uzenetek` elhagyása listáz, a `visszaallit:True` visszavonja a megadott kizárást. A kizárásokat a bot a helyi `usr/wrapped_hall_exclusions/` könyvtárban tartja. A privát előnézet választómenüje ugyanide menti őket.
-- `/wrapped_cancel`: bármelyik Wrapped-futást leállítja; mind a hét parancs guild-only, alapértelmezésben tiltott, futáskor tényleges bottulajdonos-ellenőrzéssel. A privát parancsokhoz engedélyezni kell a DM-eket. Szerverenként egyszerre egy futás.
+| Funkció | Szükséges jog |
+| --- | --- |
+| Linkjavítás | Manage Messages az eredeti embed elrejtéséhez |
+| Szerepkörök | Manage Roles; a bot szerepköre legyen a kiosztható szerepkörök fölött |
+| Emoji importálása | Create Expressions vagy Manage Expressions a kérőnek és a botnak is |
+| Játékmegjelenési események | Manage Events a kérőnek és a botnak is |
 
-közös órák – mióta nem történt meg?
-- `/timer indit nev:Cserna elkésett` — elindít egy új órát mostantól. Több külön nevű óra futhat egyszerre, szerverenként külön.
-- `/timer nullaz nev:Cserna elkésett` — megint megtörtént: elmenti az előző széria hosszát, és újraindítja az órát. A nullázás nem törli a korábbi statokat.
-- `/timer allapot nev:Cserna elkésett` — mostani széria, legutóbbi nullázás ideje és kezdeményezője, nullázások száma, átlagos, legrövidebb és leghosszabb lezárt széria.
-- `/timer lista` vagy `/timer lista oldal:2` — a szerver órái, tízesével. A névmezőkben automatikus kiegészítés segít.
-- `/timer torles nev:Cserna elkésett megerosites:True` — végleg törli az órát és a statjait; csak az indítója vagy Manage Server joggal használható.
+### 2. Beállítások
 
-Az órák közösek: a szerver bármelyik tagja indíthat és nullázhat. A nevek 1–80 karakteresek; kis-/nagybetű, fölösleges szóköz és azonos Unicode-alak nem hoz létre külön órát. Az indítás azt jelenti, hogy az esemény most történt meg; az első lezárt széria az indítástól az első nullázásig tart. Az átlag/min/max csak a lezárt szériákat számolja, a most futót nem. A kiírt eltelt idő a lekérés pillanatában érvényes; frissítéshez kérd le újra az állapotot.
+Másold le a [`.env-example`](.env-example) fájlt `.env` néven.
 
-Az órák és a nullázási előzmények a `usr/timers.sqlite3` fájlban maradnak meg, újraindítás alatt is telik az idő. Nincs új függőség vagy `.env` beállítás; a cog automatikusan betöltődik, a parancsok a következő induláskori slash sync után jelennek meg.
+| Változó | Mire való? |
+| --- | --- |
+| `DISCORD_TOKEN` | A saját Discord-botod tokenje (kötelező). |
+| `CHANNEL` | Annak a csatornának az ID-ja, ahová induláskor a bot a „na re” üzenetet küldi (kötelező). |
+| `MORNING_HOUR`, `MORNING_MINUTE` | A napi reggeli üzenet ideje UTC-ben; mindkettő kell a reggeli funkcióhoz. |
+| `IMGFLIP_USER`, `IMGFLIP_PASS` | Imgflip-fiók a mémgeneráláshoz; opcionális. |
+| `SPECIAL_DATE`, `SPECIAL_ADJECTIVE` | Egyedi nap és melléknév a reggeli üzenethez; opcionális. |
+| `BOT_FRIENDS` | Azon botok ID-jai, amelyek megszólíthatják a ruinBotot; vesszővel elválasztva. |
 
-setup:
-Python 3.12-t használj, a Docker image is ezen fut.\
-Csinalsz magadnak discord botot meg tokent hozza https://discord.com/developers/applications  
-A Developer Portalon a Bot alatt bekapcsolod mindharom Privileged Gateway Intentet (Presence, Server Members, Message Content), a kod mindet keri.\
-Meghivod sajat szerverre `bot` es `applications.commands` scope-pal.\
-Legyen joga latni a csatornat, olvasni az elozo uzeneteket, irni, fajlt kuldeni es embedet berakni; linkjavitasnal az eredeti embed elrejtesehez Manage Messages, rolepickerhez Manage Roles es a kiosztando role-ok fole rakott bot role, a `/release`-hez neked es a botnak is Manage Events kell.\
-A projekt mappajabol dolgozol, csinalsz egy `usr` mappat, ha meg nincs (`mkdir usr`); az adatbazist meg a tobbi allapotot a bot rakja bele.\
-Az `.env-example`-t lemasolod `.env` neven, beirod a `DISCORD_TOKEN`-t meg a `CHANNEL` csatorna ID-t, ahova irja h na re.\
-A `MORNING_HOUR` / `MORNING_MINUTE` is legyen kitoltve, kulonben a reggeli cog nem tolt be. UTC-ben ertendo: a pelda szerinti 7:00 itthon telen 8, nyaron 9.\
-Imgflip fiokadat csak az Imgflip-es memekhez kell, a tobbi opcionalis cucc maradhat uresen.\
-A sajat szervered ID-jara atirod a `232227916036046849`-et a `main.py` fajlban, az indulaskori slash sync ezt hasznalja.\
-Requirementset felrakod: `python -m pip install -r requirements.txt` (erdemes virtualenvben).\
-Elinditod ugyanebbol a mappabol: `python main.py`. Prefix: `r!`, a slash parancsokat indulaskor szinkronizalja.\
-Ha valami nem tolt be, nezd a konzolt meg a `ruinbot.log`-ot. A `usr` mappat tartsd meg ujrainditas/frissites kozott, ott laknak az adatok.\
+A reggeli üzenet példabeli UTC 07:00 időpontja Budapesten télen 08:00, nyáron 09:00.
 
-bot-baratok (opcionalis):  
-.env-be BOT_FRIENDS=<bot user id, vesszovel tobbet> — az itt felsorolt botok taggelhetik/replyzhetik a ruinbotot es valaszt kapnak (pinggel), minden mas bot tovabbra is ignoralva. A bot-barat szovegebol NEM tanul a markov.
-linkjavitas ki/be (opcionalis):  
-`r!linkfixer ki` — az egesz szerveren kikapcsolja (Manage Server jog kell), `r!linkfixer ki csatorna` — csak abban a csatornaban (Manage Channels jog kell), `r!linkfixer be` visszakapcsolja, `r!linkfixer allapot` megmutatja. A beallitas a usr/linkfixer.json-ben marad meg.
-A csatornaszintu allapot a szerver es thread eseten a szulocsatorna tiltasat is jelzi; a `be csatorna` ezeket nem irja felul.
-A Facebook-linkeket (facebook.com, www/m/mbasic/web valtozatok) facebed.com linkekre javitja, az eredeti utvonallal es query parameterekkel.
+A további, szerverfüggő integrációk opcionális beállításait az érintett cogokban találod (`CZ`, `CZ_SERV`, `KOZEL_*`, `MUSICBOT_*`, `VOCARD_IDS`). Tokent és jelszót ne commitolj.
 
-emoji import:
-`/yoink emoji:<emoji>` vagy `r!yoink <emoji>` — masik szerver egyeni emojijat hozzaadja az eredeti nevevel (az animaciot is megtartja). Neked es a botnak is Create Expressions vagy Manage Expressions jog kell.
-Mas uzenetebol is megy: valaszolj ra `r!yoink`-kal (a botnak Read Message History jog kell), vagy az uzenet menujeben Apps → Yoink emoji. Az uzenet pontosan egy egyeni emojit tartalmazzon, mas szoveg nelkul. Mindig annak a szervernek az emojijaihoz adja hozza, ahol hasznalod; az Apps valaszat csak te latod.
-Ha mar van ilyen nevu emoji, megmutatja a kettot, es csak az eredeti kero erositheti meg a hozzaadast az „Igen, masik nevvel” gombbal; ekkor egy uj, meg szabad nevet kell megadnia. A „Megse” gomb megszakitja, a kerdes 3 perc utan lejar.
+### 3. Indítás
 
-ruin ügyfélszolgálat:
-`/hivatal kerveny targy:engedélyt kérek még egy sörre` — a hivatal iktatja a kérelmet, és nyilvános határozatot hoz: engedély, elutasítás vagy teljesen értelmetlen hiánypótlás. Saját ügyintéző, indoklás, bizonyítékok, krumplis pecsét. A kérelem 3–300 karakter lehet.
-Az „Ezt megfellebbezem” gombbal vagy `/hivatal fellebbezes iktatoszam:42` paranccsal a kérelmező vagy bármelyik megjelölt érintett kérhet másodfokot. Ügyenként összesen egy fellebbezés jár, nem fejenként. A másodfok garantáltan más döntést hoz, de nem feltétlenül jobbat, és végleges. A jogerős határozat új, nyilvános üzenetként jelenik meg abban a csatornában, ahol fellebbezel; az eredeti iratot nem szerkeszti át. Ez a privát ügyiratmásolat gombjáról indított fellebbezésre is igaz. A hibákat csak a kezdeményező látja; az eredeti gomb újbóli megnyomásakor jelzi, ha az ügy már jogerős.
-Másról is adhatsz be kérelmet: `/hivatal kerveny targy:@Cserna-nak egy ban` — a Discord valódi felhasználói megjelölését használd, ne csak begépeld a nevet. A tárgy összes megjelölt felhasználója érintett lesz. Az opcionális `erintett` mezőben a Discord tagválasztójával is megadhatsz valakit, például `/hivatal kerveny targy:egy ban erintett:@Cserna`. A határozat külön felsorolja az érintetteket; a tagek megjelennek, értesítési ping nincs. Szerepkör és @everyone nem ad fellebbezési jogot. A régi ügyek tárgyában megőrzött felhasználói tageket az első frissített induláskor átvesszük.
-`/hivatal ugy iktatoszam:42` — az adott szerver ügyiratának aktuális másolata, csak neked. `/hivatal sajat` — az öt legutóbbi ügyed, beleértve azokat is, amelyekben megjelölt érintett vagy. Régebbi iratok számmal továbbra is lekérhetők.
-Fejenként és szerverenként napi 5 új ügy, a limit budapesti éjfélkor újraindul; a fellebbezés nem fogyaszt sorszámot. Az ügyek, limitek és fellebbezések a `usr/hivatal.sqlite3` fájlban maradnak meg. A gombok újraindítás után is működnek. Nincs új függőség vagy konfiguráció; a cog automatikusan betöltődik, a slash parancsok a szokásos induláskori sync után jelennek meg.
-Ez végig paródia: nincs valódi joghatás, díj, szerepkör- vagy jogosultságváltozás, és senkit nem pingel.
-Az ügyintéző- és hivatalnevek a közös `res/adjective.json` több ezer melléknevét használják. Az indoklások két részből állnak; külön bővítettük a bizonyítékokat, utasításokat és másodfokú indokokat is. Szerverenként az utolsó 20 határozat szövegelemeit kerüli a generátor, ezt az előzményt is megőrzi újraindításkor. Az eredeti ügyiratok szövege nem változik meg a frissítéstől.
+A repó gyökérkönyvtárából, Python 3.12-vel (lehetőleg virtuális környezetben):
 
-játékidő-napló (a jövőbeli gamer Wrappedhez) — kizárólag bottulajdonosnak
-- `/jatekido bekapcs` — bekapcsolja a mérést az adott szerveren. Alapból minden szerveren ki van kapcsolva.
-- `/jatekido kikapcs` — leállítja a mérést a szerveren; a futó menetek lezárulnak, az eddigi adat megmarad.
-- `/jatekido allapot` — megy-e a mérés, mióta, ki kapcsolta be, hány menet van eddig és hány fut most.
+~~~bash
+python -m venv .venv
+~~~
 
-A parancsok guild-only-k, alapból le vannak tiltva a normál tagoknak, és futáskor is ellenőrzik, hogy a bot tulajdonosa hívta-e; a válaszok privátak. Bekapcsolt szerveren a bot 5 percenként megnézi, ki mivel játszik (Discord "Playing" státusz), és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: szerver, user, játék, kezdés, utolsó észlelés, vége, dátum (budapesti idő szerint). Szerverenként külön számol: aki két bekapcsolt szerveren is bent van, mindkettőben külön menetet kap, így a Wrapped szerverenként készülhet. A menet akkor ér véget, amikor a játék eltűnik a státuszból; vége = az utolsó mintavétel, amikor még látszott. Ha a bot nem futott, a kiesett idő nem számít bele, a menet újraindul. A botok kimaradnak. Kell hozzá a **Presence Intent** a Discord Developer Portalon (Bot → Privileged Gateway Intents). Nincs új függőség vagy `.env` beállítás; a parancsok a következő induláskori slash sync után jelennek meg.
+Aktiválás Linux/macOS rendszeren: `source .venv/bin/activate`; Windowson PowerShellben: `.\.venv\Scripts\Activate.ps1`.
+
+~~~bash
+python -m pip install -r requirements.txt
+mkdir usr
+python main.py
+~~~
+
+Ha az `usr/` már létezik, nem kell újra létrehozni. A bot automatikusan betölti a cogokat, és létrehozza a szükséges adatfájlokat.
+
+## Parancsok
+
+A bot prefixe `r!`. A hibrid parancsok slash és prefix formában is használhatók (pl. `/markov` és `r!markov`). A csak slash, illetve a csak prefix parancsokat külön jelöljük.
+
+### Markov, mémek és egyéb hülyeségek
+
+| Parancs | Funkció |
+| --- | --- |
+| `/markov [seed]` | Véletlen mondat a szerver Markov-korpuszából; opcionális kezdőszöveggel. Prefixes alias: `r!mark`. |
+| `/markovpic [seed] [template]` | Imgflip-mém generált felirattal; sablonkeresővel. Slash alias: `/meme`. |
+| `/demotivator [user] [image_url]` | Demotivátor készítése. Üzeneten az Apps → Make Demotivator menüpontból is elérhető. |
+| `/captcha` | Véletlen CAPTCHA a Markov-szókincsből. |
+| `/kifogas` | Véletlen kifogás. |
+| `/gork` | Gork megmondja az igazságot. (Valójában véletlenszerű igen/nem kép.) |
+| `/cz` | Külön konfigurált szerveren elérhető becenév-generálás. |
+| `/ruin` | Brusztolás, avagy a szerencsekerék. |
+| `/ruinlb` | A nyertesek ranglistája. |
+| `/lastwin` | A legutóbbi nyertes. |
+| `/ruintrylb [which]` | Próbálkozási ranglista; `last` vagy `current` szerint. |
+
+### Szófelhő
+
+A `/wordcloud` a Discord-üzenetek szavainak gyakoriságát jeleníti meg, legfeljebb 200 szóval, fekete hátterű képen.
+
+| Példa | Eredmény |
+| --- | --- |
+| `/wordcloud` | Mindenki, minden olvasható csatorna, összes eddigi év. |
+| `/wordcloud csatorna:#általános userek:@példa1 @példa2 ev:2025` | A kiválasztott felhasználók 2025-ös üzenetei az adott csatornában. |
+| `/wordcloud userek:@példa1 ev:2026` | Egy felhasználó 2026-os üzenetei minden olvasható csatornából. |
+| `/wordcloud csatorna:#általános ev:all` | Az adott csatorna teljes előzménye, mindenkitől. |
+
+Mindhárom paraméter opcionális. Megadott csatorna vagy fórum esetén a hozzá tartozó szálakat is figyelembe veszi; ha magát a szálat választod, csak azt. Több felhasználót szóközzel választhatsz el; konkrét év 2025-től kérhető.
+
+<details>
+<summary>Indexelés, folytatás és adatkezelés</summary>
+
+- A `usr/wordcloud.sqlite3` index tárolja az üzenetekhez tartozó szerzőt, évet, csatornát és szóstatisztikát. A bot az új üzeneteket menet közben indexeli, a régebbi előzményeket pedig csatornánként pótolja. A Markov-korpusz ettől külön működik.
+- A beolvasás közben folyamatjelző látható. Ha öt perc alatt nem fejeződik be, az indexelt adatokból részleges szófelhő készül; a **Folytatás** gombbal onnan folytatható, újraindítás után is.
+- Az elfogadott töltelékszavak és a Discordos zajszavak kimaradnak a képből.
+- A csatornák olvashatóságát a bot jogosultságai alapján ellenőrzi, nem a parancsot futtató felhasználó jogosultságai alapján. Érzékeny csatornákhoz ne adj felesleges hozzáférést a botnak. A már indexelt üzenetek utólagos szerkesztése és törlése nem feltétlenül jelenik meg azonnal.
+
+</details>
+
+### Közös órák – mióta nem történt meg?
+
+A szerver tagjai közösen követhetik, mennyi idő telt el egy-egy esemény óta. Több, külön nevű óra is futhat egyszerre.
+
+| Parancs | Funkció |
+| --- | --- |
+| `/timer indit nev:Megint elkésett` | Új óra indítása. |
+| `/timer nullaz nev:Megint elkésett` | Az eltelt idő elmentése, majd az óra újraindítása. |
+| `/timer allapot nev:Megint elkésett` | Az aktuális széria, legutóbbi nullázás, darabszám és statisztikák. |
+| `/timer lista [oldal]` | A szerver órái, tízesével. |
+| `/timer torles nev:Megint elkésett megerosites:True` | Az óra és előzményeinek végleges törlése. Csak az indítója vagy Manage Server joggal használható. |
+
+A nevek 1–80 karakteresek, a kis-/nagybetű és fölösleges szóköz nem jelent új órát. A futó széria nem számít bele az átlagba és a minimum/maximum értékbe. Az idő újraindítás alatt is telik; az adatok a `usr/timers.sqlite3` fájlban maradnak.
+
+### ruin ügyfélszolgálat
+
+Bürokratikus paródia: az ügyintéző engedélyez, elutasít vagy értelmetlen hiánypótlást rendel el. Nincs valódi joghatása, szerepkör- vagy jogosultságváltozás, és nem küld pinget.
+
+| Parancs | Funkció |
+| --- | --- |
+| `/hivatal kerveny targy:engedélyt kérek még egy sörre` | Új kérelem (3–300 karakter), nyilvános határozattal. |
+| `/hivatal kerveny targy:egy ban erintett:@példa` | Kérelem megjelölt érintettel; a tárgyban szereplő valódi felhasználói tagek is számítanak. |
+| `/hivatal fellebbezes iktatoszam:42` | Másodfokú, garantáltan eltérő, végleges határozat. |
+| `/hivatal ugy iktatoszam:42` | Az ügyirat aktuális másolata, privát válaszban. |
+| `/hivatal sajat` | Az öt legutóbbi saját vagy érintettként megjelölt ügy, privát válaszban. |
+
+Naponta szerverenként öt új ügyet indíthat egy ember (budapesti éjfélkor nullázódik). Ügyenként összesen egy fellebbezés jár a kérelmezőnek vagy a megjelölt érintetteknek; a gombbal is indítható. A másodfok új nyilvános üzenet, az eredeti határozat megmarad. Az ügyek, limitek és a gombok állapota újraindítás után is működik a `usr/hivatal.sqlite3` adatbázissal.
+
+### Naptár és emlékeztetők
+
+| Parancs | Funkció |
+| --- | --- |
+| `/morning` | A reggeli üzenet kézi lekérése. |
+| `/unnepnapok` | Az év hátralévő magyar munkaszüneti napjai. |
+| `/release game:<játék>` | Játékmegjelenéshez, szezonhoz vagy ladder resethez Discord-esemény létrehozása jóváhagyás után; egyedi időpont is megadható. Nem folyamatos megjelenésfigyelő. |
+| `/teletal setup channel:#általános role:@teletál hour:16 amount:2` | Teletál emlékeztető a hét utolsó munkanapján, a példában 16 és 17 órakor (budapesti idő szerint). |
+| `/teletal status` | A következő emlékeztető időpontja. |
+| `/teletal test` | Tesztüzenet küldése. |
+| `/teletal disable` | Emlékeztetők kikapcsolása. |
+
+A Teletál-csoport alapértelmezésben Manage Server jogot kér; a `/release` parancshoz a felhasználónak és a botnak is Manage Events jogra van szüksége.
+
+### Emojik és szerepkörök
+
+| Parancs | Funkció |
+| --- | --- |
+| `/yoink emoji:<emoji>` vagy `r!yoink <emoji>` | Másik szerver egyedi emojijának importálása, animációval együtt. |
+| `/rolepicker_add role:<szerepkör>` | Kiosztható szerepkör hozzáadása (admin). |
+| `/rolepicker_remove role:<szerepkör>` | Szerepkör eltávolítása a választható listáról (admin). |
+| `/rolepicker_list` | Választható szerepkörök listája. |
+| `/iam role:<szerepkör>` | Választható szerepkör felvétele. |
+| `/iamnot role:<szerepkör>` | Saját választható szerepkör levétele. |
+
+Emojit üzenetről is importálhatsz: válaszolj rá `r!yoink`-kal, vagy válaszd az Apps → Yoink emoji menüpontot (privát válasz). A forrásüzenet pontosan egy egyedi emojit tartalmazzon. Ha a név már foglalt, a kérő három percen belül új nevet adhat meg; a művelet megszakítható.
+
+## Automatikus funkciók
+
+### Markov-tanulás
+
+A bot a szerver nem kizárt csatornáinak szövegeiből épít Markov-modellt, és megszólításra vagy válaszra is reagálhat. A `BOT_FRIENDS` listán szereplő botok kaphatnak pinggel választ, de az ő szövegükből nem tanul.
+
+| Beállítóparancs | Funkció |
+| --- | --- |
+| `/config config_name:state_size value:2` | A Markov-modell állapotméretének beállítása; a `tries` is módosítható. |
+| `/exclude_list command:add channel:#példa` | Csatorna kizárása a Markov-tanulásból. A `remove` visszavonja, a `list` listázza. |
+| `/check_logs` | A szerver Markov-fájljainak mérete. |
+
+### Linkjavítás
+
+A bot automatikusan javítja az X/Twitter-, Instagram-, Reddit-, TikTok-, Facebook- és Kick-linkek embedjeit. Ahol támogatott, az eredeti link visszaállítása, másik szolgáltató vagy nyelvi beállítás is választható.
+
+| Prefix parancs | Funkció |
+| --- | --- |
+| `r!linkfixer ki` / `r!linkfixer be` | Kikapcsolás/bekapcsolás szerverenként (Manage Server). |
+| `r!linkfixer ki csatorna` / `r!linkfixer be csatorna` | Kikapcsolás/bekapcsolás az adott csatornában (Manage Channels). |
+| `r!linkfixer allapot` | Aktuális beállítások. |
+
+Slash formában a `/linkfixer` az `allapot` és `hol` mezőket használja. A szerver- vagy szülőcsatorna-tiltást a csatornaszintű bekapcsolás nem írja felül. A beállítások a `usr/linkfixer.json` fájlban maradnak.
+
+### Napi üzenet
+
+A reggeli cog minden nap a beállított UTC-időpontban küld üzenetet a szerverek rendszercsatornájára, ha oda írhat. A reggeli parancs, névnapok és ünnepnapok működéséhez szükséges adatok a projektben, illetve a helyi API-cache-ben találhatók.
+
+### Játékidő-napló
+
+Adatgyűjtés egy későbbi, szerverenkénti gamer Wrappedhez. Alapból minden szerveren ki van kapcsolva; csak a bot tulajdonosa kapcsolhatja be.
+
+| Parancs | Funkció |
+| --- | --- |
+| `/jatekido bekapcs` | A mérés bekapcsolása az adott szerveren. |
+| `/jatekido kikapcs` | A mérés leállítása; a futó menetek lezárulnak, az eddigi adat megmarad. |
+| `/jatekido allapot` | Megy-e a mérés, mióta, ki kapcsolta be, hány menet van eddig és hány fut most. |
+
+Bekapcsolt szerveren a bot 5 percenként megnézi a tagok „Playing” státuszát, és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: szerver, felhasználó, játék, kezdés, utolsó észlelés, vége és dátum (budapesti idő szerint). Aki két bekapcsolt szerveren is bent van, mindkettőben külön menetet kap. A menet az utolsó olyan mintavételnél ér véget, amikor a játék még látszott; ha a bot nem futott, a kiesett idő nem számít bele. A botok kimaradnak. A parancsok guild-only-k, alapból rejtettek, és futáskor is ellenőrzik a bot tulajdonosát; a válaszok privátak. A működéshez a Presence intent szükséges.
+
+## Üzemeltetés és fejlesztés
+
+### Docker
+
+A [Dockerfile](Dockerfile) Python 3.12 alapú image-et készít. A [docker-compose.yml](docker-compose.yml) a projekt GHCR-image-ét használja, és külön kötetbe csatolja a `.env` fájlt, valamint az `usr/` mappát. Saját telepítésnél a hostoldali útvonalakat, a szerverazonosítót és szükség esetén az image-et igazítsd a környezetedhez.
+
+A meglévő, konfigurált Compose-telepítés frissítése:
+
+~~~bash
+docker compose pull
+docker compose up -d
+docker compose logs -f bot
+~~~
+
+A `master` ágra történő push a repó GitHub Actions workflow-jában image-buildet és VPS-deployt indíthat.
+
+### Adatok és hibakeresés
+
+- A `main.py` a belépési pont; a funkciók a `cogs/` mappában, a segédmodulok a `utils/` mappában, a statikus erőforrások a `res/` mappában vannak.
+- Az `usr/` tartalmazza a futás közben felépített adatbázisokat, Markov-korpuszt és tartós beállításokat. Frissítés és újraindítás között őrizd meg; érdemes biztonsági másolatot készíteni róla. A csatornaüzenetekből származó adatok miatt ne oszd meg nyilvánosan.
+- Ha egy cog nem tölt be, nézd meg a konzolt és a `ruinbot.log` fájlt. Ellenőrizd a jogosultságokat, az `.env` beállításait és a slash sync szerverazonosítóját.
+- `r!ping` a késleltetés ellenőrzésére szolgál. A `r!sync` és a zenelejátszó vezérlőparancsai a bot tulajdonosának vannak fenntartva.
+
+### Tesztek
+
+~~~bash
+python -m unittest discover -s tests
+~~~
+
+A fejlesztői útmutató az [AGENTS.md](AGENTS.md) fájlban található.
