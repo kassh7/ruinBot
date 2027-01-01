@@ -76,3 +76,8 @@ Másról is adhatsz be kérelmet: `/hivatal kerveny targy:@Cserna-nak egy ban` �
 Fejenként és szerverenként napi 5 új ügy, a limit budapesti éjfélkor újraindul; a fellebbezés nem fogyaszt sorszámot. Az ügyek, limitek és fellebbezések a `usr/hivatal.sqlite3` fájlban maradnak meg. A gombok újraindítás után is működnek. Nincs új függőség vagy konfiguráció; a cog automatikusan betöltődik, a slash parancsok a szokásos induláskori sync után jelennek meg.
 Ez végig paródia: nincs valódi joghatás, díj, szerepkör- vagy jogosultságváltozás, és senkit nem pingel.
 Az ügyintéző- és hivatalnevek a közös `res/adjective.json` több ezer melléknevét használják. Az indoklások két részből állnak; külön bővítettük a bizonyítékokat, utasításokat és másodfokú indokokat is. Szerverenként az utolsó 20 határozat szövegelemeit kerüli a generátor, ezt az előzményt is megőrzi újraindításkor. Az eredeti ügyiratok szövege nem változik meg a frissítéstől.
+
+játékidő-napló (a jövőbeli gamer Wrappedhez)
+- Parancs még nincs. A bot 5 percenként megnézi, ki mivel játszik (Discord "Playing" státusz), és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: user, játék, kezdés, utolsó észlelés, vége, dátum (budapesti idő szerint).
+- A menet akkor ér véget, amikor a játék eltűnik a státuszból; vége = az utolsó mintavétel, amikor még látszott. Ha a bot nem futott, a kiesett idő nem számít bele, a menet újraindul.
+- Kell hozzá a **Presence Intent** a Discord Developer Portalon (Bot → Privileged Gateway Intents). A botok kimaradnak, a több közös szerveren lévő user egyszer számít. Nincs új függőség vagy `.env` beállítás.

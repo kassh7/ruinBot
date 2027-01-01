@@ -5,7 +5,7 @@ Hungarian Discord bot ("cirkadián adjusztment", not a real robot) built on disc
 ## Project
 - Entry point: `main.py` — creates `commands.Bot` (prefix `r!`, slash tree), opens SQLite at `usr/db.sqlite` in `on_ready`, loads every `cogs/*.py` as an extension, syncs slash commands to a hardcoded guild.
 - Config: `.env` (see `.env-example`) — `DISCORD_TOKEN`, `CHANNEL` (required); `MORNING_HOUR` and `MORNING_MINUTE` are required for the morning cog to load and specify UTC. `IMGFLIP_USER/PASS`, `BOT_FRIENDS`, `SPECIAL_DATE/ADJECTIVE`, `CZ/CZ_SERV`, `KOZEL_*`, `MUSICBOT_*`, and `VOCARD_IDS` are optional settings/credentials for individual features, read via `os.getenv`.
-- Data/state lives in `usr/`: `db.sqlite` (soma tables), `markov/<guild_id>/<channel_id>.txt` text corpora, `markov_config.json`, `holidays.json` (API cache), and persistent settings in `linkfixer.json`, `rolepicker_roles.json`, and `teletal_config.json`. This dir is volume-mounted in production.
+- Data/state lives in `usr/`: `db.sqlite` (soma tables), `markov/<guild_id>/<channel_id>.txt` text corpora, `markov_config.json`, `holidays.json` (API cache), and persistent settings in `linkfixer.json`, `rolepicker_roles.json`, and `teletal_config.json`; `playtime.sqlite3` holds play sessions. This dir is volume-mounted in production.
 - Static assets in `res/` (fonts, templates, namedays, demotivator JSON).
 
 ## Commands
@@ -22,6 +22,7 @@ Hungarian Discord bot ("cirkadián adjusztment", not a real robot) built on disc
 - `cogs/soma.py` — gambling/cooldown game; SQLite tables created in `main.py` (`soma`, `somacd`, `soma_tries`, `soma_wins`).
 - `cogs/holidays.py` — Hungarian public holidays via `utils/holiday_cache.py` (caches API to `usr/holidays.json`, timezone `Europe/Budapest`).
 - Others: `teletal` (Teletál food-order reminders), `steam_release` (game lookup and Discord event creation on request, including custom dates; no continuous release tracking), `rolepicker`, `kifogas` (excuses from `res/kifogasok.json`), `linkfixer` (X/IG/Reddit/TikTok/Facebook embed links + language suffix buttons), `cz`, `grok`, `vocardcleanup`, `util` (owner commands: `r!sync`, musicbot control).
+- `cogs/playtime.py` + `utils/playtime.py` — every 5 min records each member's "Playing" activity as sessions in `usr/playtime.sqlite3` (`play_sessions`: user_id, game, application_id, started_at, last_seen_at, ended_at, date in Europe/Budapest). Data only, for a future gaming Wrapped; no commands. Sessions end at their last sighting; gaps > ~11 min (bot downtime) start a new session. Needs the Presence privileged intent enabled in the Developer Portal.
 - Each cog defines a `commands.Cog` subclass + `async def setup(bot)` at module bottom.
 
 ## Conventions
