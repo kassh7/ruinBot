@@ -188,6 +188,18 @@ Slash formában a `/linkfixer` az `allapot` és `hol` mezőket használja. A sze
 
 A reggeli cog minden nap a beállított UTC-időpontban küld üzenetet a szerverek rendszercsatornájára, ha oda írhat. A reggeli parancs, névnapok és ünnepnapok működéséhez szükséges adatok a projektben, illetve a helyi API-cache-ben találhatók.
 
+### Játékidő-napló
+
+Adatgyűjtés egy későbbi, szerverenkénti gamer Wrappedhez. Alapból minden szerveren ki van kapcsolva; csak a bot tulajdonosa kapcsolhatja be.
+
+| Parancs | Funkció |
+| --- | --- |
+| `/jatekido bekapcs` | A mérés bekapcsolása az adott szerveren. |
+| `/jatekido kikapcs` | A mérés leállítása; a futó menetek lezárulnak, az eddigi adat megmarad. |
+| `/jatekido allapot` | Megy-e a mérés, mióta, ki kapcsolta be, hány menet van eddig és hány fut most. |
+
+Bekapcsolt szerveren a bot 5 percenként megnézi a tagok „Playing” státuszát, és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: szerver, felhasználó, játék, kezdés, utolsó észlelés, vége és dátum (budapesti idő szerint). Aki két bekapcsolt szerveren is bent van, mindkettőben külön menetet kap. A menet az utolsó olyan mintavételnél ér véget, amikor a játék még látszott; ha a bot nem futott, a kiesett idő nem számít bele. A botok kimaradnak. A parancsok guild-only-k, alapból rejtettek, és futáskor is ellenőrzik a bot tulajdonosát; a válaszok privátak. A működéshez a Presence intent szükséges.
+
 ## Üzemeltetés és fejlesztés
 
 ### Docker
