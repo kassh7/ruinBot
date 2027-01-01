@@ -77,7 +77,9 @@ Fejenként és szerverenként napi 5 új ügy, a limit budapesti éjfélkor újr
 Ez végig paródia: nincs valódi joghatás, díj, szerepkör- vagy jogosultságváltozás, és senkit nem pingel.
 Az ügyintéző- és hivatalnevek a közös `res/adjective.json` több ezer melléknevét használják. Az indoklások két részből állnak; külön bővítettük a bizonyítékokat, utasításokat és másodfokú indokokat is. Szerverenként az utolsó 20 határozat szövegelemeit kerüli a generátor, ezt az előzményt is megőrzi újraindításkor. Az eredeti ügyiratok szövege nem változik meg a frissítéstől.
 
-játékidő-napló (a jövőbeli gamer Wrappedhez)
-- Parancs még nincs. A bot 5 percenként megnézi, ki mivel játszik (Discord "Playing" státusz), és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: user, játék, kezdés, utolsó észlelés, vége, dátum (budapesti idő szerint).
-- A menet akkor ér véget, amikor a játék eltűnik a státuszból; vége = az utolsó mintavétel, amikor még látszott. Ha a bot nem futott, a kiesett idő nem számít bele, a menet újraindul.
-- Kell hozzá a **Presence Intent** a Discord Developer Portalon (Bot → Privileged Gateway Intents). A botok kimaradnak, a több közös szerveren lévő user egyszer számít. Nincs új függőség vagy `.env` beállítás.
+játékidő-napló (a jövőbeli gamer Wrappedhez) — kizárólag bottulajdonosnak
+- `/jatekido bekapcs` — bekapcsolja a mérést az adott szerveren. Alapból minden szerveren ki van kapcsolva.
+- `/jatekido kikapcs` — leállítja a mérést a szerveren; a futó menetek lezárulnak, az eddigi adat megmarad.
+- `/jatekido allapot` — megy-e a mérés, mióta, ki kapcsolta be, hány menet van eddig és hány fut most.
+
+A parancsok guild-only-k, alapból le vannak tiltva a normál tagoknak, és futáskor is ellenőrzik, hogy a bot tulajdonosa hívta-e; a válaszok privátak. Bekapcsolt szerveren a bot 5 percenként megnézi, ki mivel játszik (Discord "Playing" státusz), és minden játékmenetet elment a `usr/playtime.sqlite3` `play_sessions` táblájába: szerver, user, játék, kezdés, utolsó észlelés, vége, dátum (budapesti idő szerint). Szerverenként külön számol: aki két bekapcsolt szerveren is bent van, mindkettőben külön menetet kap, így a Wrapped szerverenként készülhet. A menet akkor ér véget, amikor a játék eltűnik a státuszból; vége = az utolsó mintavétel, amikor még látszott. Ha a bot nem futott, a kiesett idő nem számít bele, a menet újraindul. A botok kimaradnak. Kell hozzá a **Presence Intent** a Discord Developer Portalon (Bot → Privileged Gateway Intents). Nincs új függőség vagy `.env` beállítás; a parancsok a következő induláskori slash sync után jelennek meg.
